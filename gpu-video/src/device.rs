@@ -45,6 +45,23 @@ impl From<u32> for Rational {
     }
 }
 
+/// How a wgpu-texture decoder makes the wgpu queue see a frame only once
+/// the GPU has written it.
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WgpuOutputWait {
+    /// The frame is handed out as soon as the copy into it is submitted, and
+    /// the wgpu queue waits for that copy (a timeline semaphore wait on every
+    /// later submission of the queue, all stages). Nothing blocks, but every
+    /// submission on the queue, also one that never touches the frame,
+    /// waits for the decoder's latest copy.
+    #[default]
+    Queue,
+    /// The decoding thread blocks until the copy into the frame has
+    /// finished, and the wgpu queue is not made to wait: for a renderer that
+    /// shares the queue and must not be held up by decoding.
+    Cpu,
+}
+
 /// An enum used to specify how the decoder should handle corrupted state
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CorruptedStateHandling {
@@ -82,6 +99,11 @@ pub struct DecoderParameters {
     ///
     /// **Defaults to 3**
     pub max_in_flight_submissions: u32,
+
+    /// See [`WgpuOutputWait`]. Used by the wgpu-texture decoder only.
+    ///
+    /// **Defaults to [`WgpuOutputWait::Queue`]**
+    pub wgpu_output_wait: WgpuOutputWait,
 }
 
 impl Default for DecoderParameters {
@@ -91,6 +113,7 @@ impl Default for DecoderParameters {
             bytestream_format: Default::default(),
             usage_flags: Default::default(),
             max_in_flight_submissions: 3,
+            wgpu_output_wait: WgpuOutputWait::Queue,
         }
     }
 }
@@ -119,6 +142,11 @@ pub struct DecoderParametersH265 {
     ///
     /// **Defaults to 3**
     pub max_in_flight_submissions: u32,
+
+    /// See [`WgpuOutputWait`]. Used by the wgpu-texture decoder only.
+    ///
+    /// **Defaults to [`WgpuOutputWait::Queue`]**
+    pub wgpu_output_wait: WgpuOutputWait,
 }
 
 impl Default for DecoderParametersH265 {
@@ -128,6 +156,7 @@ impl Default for DecoderParametersH265 {
             bytestream_format: Default::default(),
             usage_flags: Default::default(),
             max_in_flight_submissions: 3,
+            wgpu_output_wait: WgpuOutputWait::Queue,
         }
     }
 }

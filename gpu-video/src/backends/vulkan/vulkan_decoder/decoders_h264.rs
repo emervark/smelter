@@ -234,6 +234,9 @@ impl VulkanWgpuTexturesDecoderH264 {
                 usage_flags: Default::default(),
             },
         )?;
+        let mut decoder = decoder;
+        decoder.decoder.cpu_output_wait =
+            parameters.wgpu_output_wait == crate::parameters::WgpuOutputWait::Cpu;
         let submission_tracker = SubmissionTracker::new(
             decoder.decoder.tracker.semaphore_tracker.semaphore.clone(),
             waiter_thread,

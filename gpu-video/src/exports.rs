@@ -3,7 +3,7 @@ pub mod parameters {
     pub use crate::device::{
         ColorRange, ColorSpace, CorruptedStateHandling, DecoderParameters, DecoderParametersH265,
         EncoderOutputParameters, EncoderParametersH264, EncoderParametersH265, Rational,
-        VideoDeviceDescriptor, VideoParameters,
+        VideoDeviceDescriptor, VideoParameters, WgpuOutputWait,
     };
     pub use crate::instance::VideoInstanceDescriptor;
     pub use crate::parser::h264::{AvccPrefixLength, InputBytestreamFormatH264};

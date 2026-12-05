@@ -102,6 +102,10 @@ pub(crate) struct VulkanDecoder<'a, C: DecodeCodec> {
     decode_query_pool_size: u32,
     #[cfg(feature = "wgpu")]
     wgpu_wait_semaphore: Option<Arc<WgpuQueueWaitSemaphore>>,
+    /// [`crate::parameters::WgpuOutputWait::Cpu`]: block until a frame's copy has
+    /// finished instead of making the wgpu queue wait for it.
+    #[cfg(feature = "wgpu")]
+    pub(crate) cpu_output_wait: bool,
 }
 
 impl<C: DecodeCodec> Drop for VulkanDecoder<'_, C> {
@@ -150,6 +154,8 @@ impl<C: DecodeCodec> VulkanDecoder<'_, C> {
             decode_query_pool_size,
             #[cfg(feature = "wgpu")]
             wgpu_wait_semaphore: None,
+            #[cfg(feature = "wgpu")]
+            cpu_output_wait: false,
         })
     }
 }
@@ -535,6 +541,36 @@ impl<'a, C: DecodeCodec> VulkanDecoder<'a, C> {
     }
 
     #[cfg(feature = "wgpu")]
+    /// Makes the frame copied at `value` safe for the wgpu queue: waits for it
+    /// here ([`crate::parameters::WgpuOutputWait::Cpu`]), or adds the wait to
+    /// the queue. Returns what the frame's texture holds until it is dropped.
+    #[cfg(feature = "wgpu")]
+    fn wgpu_queue_wait(
+        &mut self,
+        wgpu_queue: &wgpu::Queue,
+        value: SemaphoreWaitValue,
+    ) -> Result<Option<Arc<WgpuQueueWaitSemaphore>>, VulkanDecoderError> {
+        if self.cpu_output_wait {
+            self.tracker
+                .semaphore_tracker
+                .semaphore
+                .wait(value, u64::MAX)?;
+            return Ok(None);
+        }
+        let wait_semaphore = self
+            .wgpu_wait_semaphore
+            .get_or_insert_with(|| {
+                Arc::new(WgpuQueueWaitSemaphore::new(
+                    self.tracker.semaphore_tracker.semaphore.clone(),
+                    wgpu_queue.clone(),
+                ))
+            })
+            .clone();
+        wait_semaphore.add_wait(value, vk::PipelineStageFlags::ALL_COMMANDS);
+        Ok(Some(wait_semaphore))
+    }
+
+    #[cfg(feature = "wgpu")]
     fn output_to_wgpu_texture(
         &mut self,
         wgpu_device: &wgpu::Device,
@@ -689,16 +725,7 @@ impl<'a, C: DecodeCodec> VulkanDecoder<'a, C> {
             DecoderTrackerWaitState::DownloadImageToBuffer,
         )?;
 
-        let wait_semaphore = self
-            .wgpu_wait_semaphore
-            .get_or_insert_with(|| {
-                Arc::new(WgpuQueueWaitSemaphore::new(
-                    self.tracker.semaphore_tracker.semaphore.clone(),
-                    wgpu_queue.clone(),
-                ))
-            })
-            .clone();
-        wait_semaphore.add_wait(semaphore_wait_value, vk::PipelineStageFlags::ALL_COMMANDS);
+        let wait_semaphore = self.wgpu_queue_wait(wgpu_queue, semaphore_wait_value)?;
 
         let image = Arc::new(image);
         let image_clone = image.clone();
@@ -947,22 +974,13 @@ impl<'a, C: DecodeCodec> VulkanDecoder<'a, C> {
             DecoderTrackerWaitState::DownloadImageToBuffer,
         )?;
 
-        let wait_semaphore = self
-            .wgpu_wait_semaphore
-            .get_or_insert_with(|| {
-                Arc::new(WgpuQueueWaitSemaphore::new(
-                    self.tracker.semaphore_tracker.semaphore.clone(),
-                    wgpu_queue.clone(),
-                ))
-            })
-            .clone();
-        wait_semaphore.add_wait(semaphore_wait_value, vk::PipelineStageFlags::ALL_COMMANDS);
+        let wait_semaphore = self.wgpu_queue_wait(wgpu_queue, semaphore_wait_value)?;
 
         let wrap_plane = |image: Image,
                           extent: vk::Extent3D,
                           format: wgpu::TextureFormat,
                           label: &'static str,
-                          wait_semaphore: Arc<WgpuQueueWaitSemaphore>|
+                          wait_semaphore: Option<Arc<WgpuQueueWaitSemaphore>>|
          -> wgpu::Texture {
             let size = wgpu::Extent3d {
                 width: extent.width,
