@@ -2,6 +2,7 @@ mod annexb;
 mod avcc;
 
 use super::h264::InputBytestreamFormatH264;
+use super::h265::InputBytestreamFormatH265;
 use annexb::AnnexBSplitter;
 use avcc::AvccSplitter;
 
@@ -24,6 +25,15 @@ impl NALUSplitter {
         match bytestream_format {
             InputBytestreamFormatH264::AnnexB => Self::AnnexB(AnnexBSplitter::default()),
             InputBytestreamFormatH264::Avcc { prefix_length } => {
+                Self::Avcc(AvccSplitter::new(prefix_length))
+            }
+        }
+    }
+
+    pub(crate) fn new_h265(bytestream_format: InputBytestreamFormatH265) -> Self {
+        match bytestream_format {
+            InputBytestreamFormatH265::AnnexB => Self::AnnexB(AnnexBSplitter::default()),
+            InputBytestreamFormatH265::Hvcc { prefix_length } => {
                 Self::Avcc(AvccSplitter::new(prefix_length))
             }
         }

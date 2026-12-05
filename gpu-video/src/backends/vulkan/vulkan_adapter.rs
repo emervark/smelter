@@ -44,6 +44,8 @@ pub struct VulkanAdapter<'a> {
     pub(crate) queue_indices: QueueIndices<'static>,
     pub(crate) decode_capabilities: Option<NativeDecodeCapabilities>,
     pub(crate) encode_capabilities: Option<NativeEncodeCapabilities>,
+    supported_decode_codec_extensions: Vec<&'static CStr>,
+    supported_encode_codec_extensions: Vec<&'static CStr>,
     pub(crate) info: VulkanAdapterInfo,
 }
 
@@ -123,11 +125,6 @@ impl<'a> VulkanAdapter<'a> {
 
         unsafe { instance.get_physical_device_queue_family_properties2(device, &mut queues) };
 
-        let decode_capabilities =
-            NativeDecodeCapabilities::query(instance, device, supported_decode_operations);
-        let encode_capabilities =
-            NativeEncodeCapabilities::query(instance, device, supported_encode_operations);
-
         let queue_counts = queues
             .iter()
             .map(|q| q.queue_family_properties.queue_count)
@@ -175,7 +172,6 @@ impl<'a> VulkanAdapter<'a> {
             true => find_video_queue_idx(
                 &queues,
                 vk::QueueFlags::VIDEO_DECODE_KHR,
-                // TODO: for now, we only look for a single queue that supports all decoding
                 supported_decode_operations,
             ),
             false => None,
@@ -184,7 +180,6 @@ impl<'a> VulkanAdapter<'a> {
             true => find_video_queue_idx(
                 &queues,
                 vk::QueueFlags::VIDEO_ENCODE_KHR,
-                // TODO: for now, we only look for a single queue that supports all encoding
                 supported_encode_operations,
             ),
             false => None,
@@ -194,6 +189,29 @@ impl<'a> VulkanAdapter<'a> {
             debug!("device does not have any queues that support video operations");
             return None;
         }
+
+        let actual_decode_operations = decode_queue_idx
+            .map_or(vk::VideoCodecOperationFlagsKHR::empty(), |idx| {
+                supported_decode_operations & video_properties[idx].video_codec_operations
+            });
+        let actual_encode_operations = encode_queue_idx
+            .map_or(vk::VideoCodecOperationFlagsKHR::empty(), |idx| {
+                supported_encode_operations & video_properties[idx].video_codec_operations
+            });
+
+        let supported_decode_codec_extensions = supported_decode_codec_extensions
+            .into_iter()
+            .filter(|ext| actual_decode_operations.intersects(extension_to_codec_operation(ext)))
+            .collect::<Vec<_>>();
+        let supported_encode_codec_extensions = supported_encode_codec_extensions
+            .into_iter()
+            .filter(|ext| actual_encode_operations.intersects(extension_to_codec_operation(ext)))
+            .collect::<Vec<_>>();
+
+        let decode_capabilities =
+            NativeDecodeCapabilities::query(instance, device, actual_decode_operations);
+        let encode_capabilities =
+            NativeEncodeCapabilities::query(instance, device, actual_encode_operations);
 
         debug!("decode capabilities: {decode_capabilities:#?}");
         debug!("encode capabilities: {encode_capabilities:#?}");
@@ -252,7 +270,7 @@ impl<'a> VulkanAdapter<'a> {
                     query_result_status_properties: query_result_status_properties
                         [compute_queue_idx],
                 },
-                h264_decode: decode_queue_idx.map(|idx| QueueIndex {
+                decode: decode_queue_idx.map(|idx| QueueIndex {
                     family_index: idx,
                     queue_count: queue_counts[idx] as usize,
                     video_properties: video_properties[idx],
@@ -272,16 +290,18 @@ impl<'a> VulkanAdapter<'a> {
                         [graphics_transfer_compute_queue_idx],
                 },
             },
-            decode_capabilities: if supports_any_decoding {
+            decode_capabilities: if decode_queue_idx.is_some() {
                 Some(decode_capabilities)
             } else {
                 None
             },
-            encode_capabilities: if supports_any_encoding {
+            encode_capabilities: if encode_queue_idx.is_some() {
                 Some(encode_capabilities)
             } else {
                 None
             },
+            supported_decode_codec_extensions,
+            supported_encode_codec_extensions,
             info,
         })
     }
@@ -307,7 +327,7 @@ impl<'a> VulkanAdapter<'a> {
                 false => [].iter().copied(),
             })
             .chain(match self.supports_decoding() {
-                true => DECODE_CODEC_EXTENSIONS.iter().copied(),
+                true => self.supported_decode_codec_extensions.iter().copied(),
                 false => [].iter().copied(),
             })
             .chain(match self.supports_encoding() {
@@ -315,7 +335,7 @@ impl<'a> VulkanAdapter<'a> {
                 false => [].iter().copied(),
             })
             .chain(match self.supports_encoding() {
-                true => ENCODE_CODEC_EXTENSIONS.iter().copied(),
+                true => self.supported_encode_codec_extensions.iter().copied(),
                 false => [].iter().copied(),
             })
             .collect::<Vec<_>>()
@@ -439,8 +459,8 @@ fn check_extensions<'a>(
 }
 
 fn supported_extensions<'a>(
-    required_extensions: &'a [&'a CStr],
-    available_extensions: &'a [vk::ExtensionProperties],
+    required_extensions: &[&'a CStr],
+    available_extensions: &[vk::ExtensionProperties],
 ) -> Vec<&'a CStr> {
     required_extensions
         .iter()
@@ -457,26 +477,30 @@ fn supported_extensions<'a>(
         .collect()
 }
 
+fn extension_to_codec_operation(ext: &CStr) -> vk::VideoCodecOperationFlagsKHR {
+    match ext {
+        name if name == vk::KHR_VIDEO_ENCODE_H264_NAME => {
+            vk::VideoCodecOperationFlagsKHR::ENCODE_H264
+        }
+        name if name == vk::KHR_VIDEO_ENCODE_H265_NAME => {
+            vk::VideoCodecOperationFlagsKHR::ENCODE_H265
+        }
+        name if name == vk::KHR_VIDEO_DECODE_H264_NAME => {
+            vk::VideoCodecOperationFlagsKHR::DECODE_H264
+        }
+        name if name == vk::KHR_VIDEO_DECODE_H265_NAME => {
+            vk::VideoCodecOperationFlagsKHR::DECODE_H265
+        }
+        _ => vk::VideoCodecOperationFlagsKHR::empty(),
+    }
+}
+
 fn extensions_to_codec_operations(extensions: &[&CStr]) -> vk::VideoCodecOperationFlagsKHR {
     extensions
         .iter()
         .copied()
         .fold(vk::VideoCodecOperationFlagsKHR::empty(), |acc, ext| {
-            acc | match ext {
-                name if name == vk::KHR_VIDEO_ENCODE_H264_NAME => {
-                    vk::VideoCodecOperationFlagsKHR::ENCODE_H264
-                }
-                name if name == vk::KHR_VIDEO_ENCODE_H265_NAME => {
-                    vk::VideoCodecOperationFlagsKHR::ENCODE_H265
-                }
-                name if name == vk::KHR_VIDEO_DECODE_H264_NAME => {
-                    vk::VideoCodecOperationFlagsKHR::DECODE_H264
-                }
-                name if name == vk::KHR_VIDEO_DECODE_H265_NAME => {
-                    vk::VideoCodecOperationFlagsKHR::DECODE_H265
-                }
-                _ => vk::VideoCodecOperationFlagsKHR::empty(),
-            }
+            acc | extension_to_codec_operation(ext)
         })
 }
 
@@ -485,6 +509,8 @@ fn find_video_queue_idx(
     queue_flag: vk::QueueFlags,
     video_codec_operation: vk::VideoCodecOperationFlagsKHR,
 ) -> Option<usize> {
+    let mut best_partial: Option<(usize, u32)> = None;
+
     for (i, queue) in queues.iter().enumerate() {
         if !queue
             .queue_family_properties
@@ -495,18 +521,25 @@ fn find_video_queue_idx(
         }
 
         unsafe {
-            find_ext!(queue, video_properties @ vk::QueueFamilyVideoPropertiesKHR =>
+            find_ext!(queue, video_properties @ vk::QueueFamilyVideoPropertiesKHR => {
                 if video_properties
                     .video_codec_operations
                     .contains(video_codec_operation)
                 {
                     return Some(i);
                 }
-            );
+
+                let matched = (video_properties.video_codec_operations & video_codec_operation)
+                    .as_raw()
+                    .count_ones();
+                if matched > 0 && best_partial.is_none_or(|(_, best)| matched > best) {
+                    best_partial = Some((i, matched));
+                }
+            });
         }
     }
 
-    None
+    best_partial.map(|(i, _)| i)
 }
 
 #[derive(Clone)]

@@ -108,7 +108,7 @@ pub(crate) struct Queues {
     pub(crate) transfer: Queue,
     #[cfg_attr(not(feature = "transcoder"), allow(dead_code))]
     pub(crate) compute: Queue,
-    pub(crate) h264_decode: Option<Arc<VideoQueues>>,
+    pub(crate) decode: Option<Arc<VideoQueues>>,
     pub(crate) encode: Option<Arc<VideoQueues>>,
     pub(crate) wgpu: Queue,
 }
@@ -123,7 +123,7 @@ pub(crate) struct QueueIndex<'a> {
 pub(crate) struct QueueIndices<'a> {
     pub(crate) transfer: QueueIndex<'a>,
     pub(crate) compute: QueueIndex<'a>,
-    pub(crate) h264_decode: Option<QueueIndex<'a>>,
+    pub(crate) decode: Option<QueueIndex<'a>>,
     pub(crate) encode: Option<QueueIndex<'a>>,
     pub(crate) graphics_transfer_compute: QueueIndex<'a>,
 }
@@ -136,7 +136,7 @@ impl QueueIndices<'_> {
             (Some(&self.transfer), 1),
             (Some(&self.compute), 1),
             (Some(&self.graphics_transfer_compute), 1),
-            (self.h264_decode.as_ref(), usize::MAX),
+            (self.decode.as_ref(), usize::MAX),
             (self.encode.as_ref(), usize::MAX),
         ];
 

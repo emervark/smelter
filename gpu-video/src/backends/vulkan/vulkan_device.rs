@@ -5,9 +5,10 @@ use std::sync::Arc;
 
 use ash::vk;
 
-use crate::backends::vulkan::codec::EncodeCodec;
-use crate::backends::vulkan::codec::h264::H264Codec;
-use crate::backends::vulkan::vulkan_decoder::decoders_h264::VulkanBytesDecoderH264;
+use crate::backends::vulkan::codec::{DecodeCodec, EncodeCodec};
+use crate::backends::vulkan::vulkan_decoder::{
+    decoders_h264::VulkanBytesDecoderH264, decoders_h265::VulkanBytesDecoderH265,
+};
 use crate::backends::vulkan::vulkan_encoder::FullEncoderParameters;
 use crate::backends::vulkan::waiter_thread::{WaiterThread, WaiterThreadHandle};
 use crate::backends::vulkan::{
@@ -16,13 +17,15 @@ use crate::backends::vulkan::{
 use crate::backends::vulkan::{VulkanCommonError, wrappers::*};
 use crate::capabilities::{DecodeCapabilities, EncodeCapabilities};
 use crate::device::{
-    ColorRange, CoreVideoDeviceBackend, DecoderParameters, EncoderOutputParameters,
-    EncoderParametersH264, EncoderParametersH265, Rational, VideoDeviceDescriptor,
+    ColorRange, CoreVideoDeviceBackend, DecoderParameters, DecoderParametersH265,
+    EncoderOutputParameters, EncoderParametersH264, EncoderParametersH265, Rational,
+    VideoDeviceDescriptor,
 };
 use crate::parameters::EncoderPreset;
 use crate::{
-    BytesDecoderH264, BytesEncoderH264, BytesEncoderH265, EncodedOutputChunk, OutputFrame,
-    RawFrameData, VideoBackendError, VideoDecoderError, VideoDeviceInitError, VideoEncoderError,
+    BytesDecoderH264, BytesDecoderH265, BytesEncoderH264, BytesEncoderH265, EncodedOutputChunk,
+    OutputFrame, RawFrameData, VideoBackendError, VideoDecoderError, VideoDeviceInitError,
+    VideoEncoderError,
 };
 
 use self::caps::{
@@ -54,6 +57,15 @@ impl CoreVideoDeviceBackend for VulkanDevice {
         on_frame_callback: Box<dyn FnMut(OutputFrame<RawFrameData>) + Send>,
     ) -> Result<BytesDecoderH264, VideoDecoderError> {
         VulkanDevice::create_bytes_decoder_h264(self, parameters, on_frame_callback)
+            .map_err(Into::into)
+    }
+
+    fn create_bytes_decoder_h265(
+        self: Arc<Self>,
+        parameters: DecoderParametersH265,
+        on_frame_callback: Box<dyn FnMut(OutputFrame<RawFrameData>) + Send>,
+    ) -> Result<BytesDecoderH265, VideoDecoderError> {
+        VulkanDevice::create_bytes_decoder_h265(self, parameters, on_frame_callback)
             .map_err(Into::into)
     }
 
@@ -185,16 +197,16 @@ impl VulkanDevice {
             _instance: instance.instance.clone(),
         });
 
-        let h264_decode_queues =
+        let decode_queues =
             queue_indices
-                .h264_decode
+                .decode
                 .as_ref()
                 .map_or(Vec::new(), |queue_family_index| {
                     (0..queue_family_index.queue_count)
                         .map(|idx| queue_from_device(device.clone(), queue_family_index, idx))
                         .collect::<Vec<_>>()
                 });
-        let h264_encode_queues =
+        let encode_queues =
             queue_indices
                 .encode
                 .as_ref()
@@ -220,8 +232,8 @@ impl VulkanDevice {
         let queues = Queues {
             transfer: transfer_queue,
             compute: compute_queue,
-            h264_decode: VideoQueues::new(h264_decode_queues.into_boxed_slice()).map(Arc::new),
-            encode: VideoQueues::new(h264_encode_queues.into_boxed_slice()).map(Arc::new),
+            decode: VideoQueues::new(decode_queues.into_boxed_slice()).map(Arc::new),
+            encode: VideoQueues::new(encode_queues.into_boxed_slice()).map(Arc::new),
             wgpu: wgpu_queue,
         };
 
@@ -257,6 +269,23 @@ impl VulkanDevice {
         )?;
 
         Ok(BytesDecoderH264 {
+            backend: Box::new(backend),
+        })
+    }
+
+    pub fn create_bytes_decoder_h265(
+        self: Arc<Self>,
+        parameters: DecoderParametersH265,
+        on_frame_callback: Box<dyn FnMut(OutputFrame<RawFrameData>) + Send>,
+    ) -> Result<BytesDecoderH265, VulkanDecoderError> {
+        let backend = VulkanBytesDecoderH265::new(
+            Arc::new(self.decoding_device()?),
+            parameters,
+            on_frame_callback,
+            self.waiter_thread.clone(),
+        )?;
+
+        Ok(BytesDecoderH265 {
             backend: Box::new(backend),
         })
     }
@@ -349,29 +378,26 @@ impl VulkanDevice {
         })
     }
 
-    pub(crate) fn decoding_device(self: &Arc<Self>) -> Result<DecodingDevice, VulkanDecoderError> {
-        let decode_caps = self
+    pub(crate) fn decoding_device<C: DecodeCodec>(
+        self: &Arc<Self>,
+    ) -> Result<DecodingDevice<C>, VulkanDecoderError> {
+        let native_caps = self
             .native_decode_capabilities()
-            .ok_or(VulkanDecoderError::VulkanDecoderUnsupported)?
-            .h264
-            .as_ref()
             .ok_or(VulkanDecoderError::VulkanDecoderUnsupported)?;
-
-        let max_profile = decode_caps
-            .max_profile()
+        let codec_caps = C::decode_codec_capabilities(native_caps)
+            .ok_or(VulkanDecoderError::VulkanDecoderUnsupported)?;
+        let profile_capabilities = C::max_decode_profile_capabilities(codec_caps)
+            .cloned()
             .ok_or(VulkanDecoderError::VulkanDecoderUnsupported)?;
 
         Ok(DecodingDevice {
             vulkan_device: self.clone(),
-            h264_decode_queues: self
+            decode_queues: self
                 .queues
-                .h264_decode
+                .decode
                 .clone()
                 .ok_or(VulkanDecoderError::VulkanDecoderUnsupported)?,
-            profile_capabilities: decode_caps
-                .profile(max_profile)
-                .cloned()
-                .ok_or(VulkanDecoderError::VulkanDecoderUnsupported)?,
+            profile_capabilities,
         })
     }
 
@@ -502,13 +528,13 @@ impl std::fmt::Debug for VulkanDevice {
     }
 }
 
-pub(crate) struct DecodingDevice {
+pub(crate) struct DecodingDevice<C: DecodeCodec> {
     pub(crate) vulkan_device: Arc<VulkanDevice>,
-    pub(crate) h264_decode_queues: Arc<VideoQueues>,
-    pub(crate) profile_capabilities: NativeDecodeProfileCapabilities<H264Codec>,
+    pub(crate) decode_queues: Arc<VideoQueues>,
+    pub(crate) profile_capabilities: NativeDecodeProfileCapabilities<C>,
 }
 
-impl Deref for DecodingDevice {
+impl<C: DecodeCodec> Deref for DecodingDevice<C> {
     type Target = VulkanDevice;
 
     fn deref(&self) -> &Self::Target {

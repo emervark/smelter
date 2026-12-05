@@ -67,15 +67,12 @@ impl VideoSessionParameters {
         })
     }
 
-    pub(crate) fn add(
+    pub(crate) fn add<C: Codec>(
         &self,
-        sps: &[vk::native::StdVideoH264SequenceParameterSet],
-        pps: &[vk::native::StdVideoH264PictureParameterSet],
+        parameters: C::VkParameters<'_>,
         update_sequence_count: u32,
     ) -> Result<(), VulkanCommonError> {
-        let mut parameters_add_info = vk::VideoDecodeH264SessionParametersAddInfoKHR::default()
-            .std_sp_ss(sps)
-            .std_pp_ss(pps);
+        let mut parameters_add_info = C::decode_parameters_add_info(&parameters);
 
         let update_info = vk::VideoSessionParametersUpdateInfoKHR::default()
             .update_sequence_count(update_sequence_count)

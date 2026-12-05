@@ -8,6 +8,7 @@ use ash::vk;
 use crate::{
     backends::vulkan::{
         VulkanDevice,
+        codec::DecodeCodec,
         vulkan_decoder::{DecodeSubmission, DecoderTrackerWaitState},
         vulkan_encoder::{EncoderTrackerWaitState, async_encoder::DynVulkanEncoder},
         vulkan_transcoder::VulkanTranscoderError,
@@ -364,9 +365,9 @@ impl ResizingPipeline {
         Ok(descriptors)
     }
 
-    pub(crate) fn run(
+    pub(crate) fn run<C: DecodeCodec>(
         &mut self,
-        input_submission: &mut DecodeSubmission,
+        input_submission: &mut DecodeSubmission<'_, '_, C>,
         input_cropped_extent: vk::Extent2D,
         encoders: &mut [Box<dyn DynVulkanEncoder>],
     ) -> Result<ResizeSubmission, VulkanTranscoderError> {

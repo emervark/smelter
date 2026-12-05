@@ -12,6 +12,7 @@ use crate::{
     DecoderEvent, OutputFrame, RawFrameData,
     backends::vulkan::{
         VulkanDecoder,
+        codec::h264::H264Codec,
         vulkan_decoder::{
             DecodeSubmission, DecoderTracker, DownloadFrameSubmission, ImageModifiers,
             VulkanDecoderError,
@@ -30,13 +31,13 @@ use crate::{
 };
 
 pub(crate) struct VulkanDecoderH264 {
-    decoder: VulkanDecoder<'static>,
+    decoder: VulkanDecoder<'static, H264Codec>,
     event_processor: EventProcessorH264,
 }
 
 impl VulkanDecoderH264 {
     pub(crate) fn new(
-        decoding_device: Arc<DecodingDevice>,
+        decoding_device: Arc<DecodingDevice<H264Codec>>,
         parameters: DecoderParameters,
         image_modifiers: ImageModifiers,
     ) -> Result<Self, VulkanDecoderError> {
@@ -69,8 +70,8 @@ impl VulkanDecoderH264 {
     pub(crate) fn decode(
         &mut self,
         instruction: DecoderInstruction,
-    ) -> Result<Option<DecodeSubmission<'_, 'static>>, VulkanDecoderError> {
-        self.decoder.decode(instruction)
+    ) -> Result<Option<DecodeSubmission<'_, 'static, H264Codec>>, VulkanDecoderError> {
+        self.decoder.decode(instruction.into())
     }
 
     #[cfg_attr(not(feature = "transcoder"), expect(dead_code))]
@@ -97,7 +98,7 @@ struct BytesOutput {
 
 impl VulkanBytesDecoderH264 {
     pub(crate) fn new(
-        decoding_device: Arc<DecodingDevice>,
+        decoding_device: Arc<DecodingDevice<H264Codec>>,
         parameters: DecoderParameters,
         on_frame_callback: Box<dyn FnMut(OutputFrame<RawFrameData>) + Send>,
         waiter_thread: Arc<WaiterThreadHandle>,
@@ -136,7 +137,7 @@ impl VulkanBytesDecoderH264 {
     }
 }
 
-impl VideoDecoderBackend for VulkanBytesDecoderH264 {
+impl VideoDecoderBackend<AccessUnit> for VulkanBytesDecoderH264 {
     fn process_event_bytes(
         &mut self,
         event: DecoderEvent<'_, AccessUnit>,
@@ -216,7 +217,7 @@ pub(crate) struct VulkanWgpuTexturesDecoderH264 {
 #[cfg(feature = "wgpu")]
 impl VulkanWgpuTexturesDecoderH264 {
     pub(crate) fn new(
-        decoding_device: Arc<DecodingDevice>,
+        decoding_device: Arc<DecodingDevice<H264Codec>>,
         parameters: DecoderParameters,
         wgpu_device: wgpu::Device,
         wgpu_queue: wgpu::Queue,
@@ -251,7 +252,7 @@ impl VulkanWgpuTexturesDecoderH264 {
 }
 
 #[cfg(feature = "wgpu")]
-impl crate::decoders::WgpuVideoDecoderBackend for VulkanWgpuTexturesDecoderH264 {
+impl crate::decoders::WgpuVideoDecoderBackend<AccessUnit> for VulkanWgpuTexturesDecoderH264 {
     fn process_event_textures(
         &mut self,
         event: DecoderEvent<'_, AccessUnit>,

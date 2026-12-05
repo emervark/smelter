@@ -1,5 +1,6 @@
 use thiserror::Error;
 
+use super::h264::AvccPrefixLength;
 use super::nalu_splitter::NALUSplitter;
 
 pub(crate) mod au_splitter;
@@ -8,6 +9,8 @@ pub(crate) mod common;
 pub(crate) mod nalu;
 pub(crate) mod poc_rps;
 pub(crate) mod pps;
+#[cfg(supported)]
+pub(crate) mod reference_manager;
 pub(crate) mod slice;
 pub(crate) mod sps;
 pub(crate) mod vps;
@@ -15,11 +18,35 @@ pub(crate) mod vps;
 #[cfg(test)]
 mod tests;
 
-use au_splitter::{AccessUnitH265, AuSplitterH265, NalParserH265};
+pub use au_splitter::AccessUnitH265;
+use au_splitter::{AuSplitterH265, NalParserH265};
 use bitstream::BitstreamError;
 
+/// Byte length of the NAL unit length prefix in HVCC streams.
+pub type HvccPrefixLength = AvccPrefixLength;
+
+/// Format of the H.265 (HEVC) bytestream fed to the parser.
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputBytestreamFormatH265 {
+    /// NAL units are separated by start codes (`0x000001` or `0x00000001`).
+    #[default]
+    AnnexB,
+
+    /// Each NAL unit is prefixed with its length as a 1, 2 or 4-byte big-endian integer.
+    ///
+    /// The prefix length is stored in the `lengthSizeMinusOne` field of the
+    /// `HEVCDecoderConfigurationRecord` (the `hvcC` box in MP4 / `CodecPrivate` in Matroska).
+    /// In practice the prefix is almost always 4 bytes long.
+    Hvcc { prefix_length: HvccPrefixLength },
+}
+
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ParserOptionsH265 {
+    pub input_format: InputBytestreamFormatH265,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
-pub(crate) enum ParserErrorH265 {
+pub enum ParserErrorH265 {
     #[error("HEVC bitstream error: {0}")]
     Bitstream(#[from] BitstreamError),
 
@@ -50,25 +77,33 @@ pub(crate) enum ParserErrorH265 {
     UnknownSps(u8),
 }
 
-/// Streaming Annex B HEVC parser producing [`AccessUnitH265`]s.
+/// Streaming Annex B / HVCC HEVC parser producing [`AccessUnitH265`]s.
 ///
-/// Reuses the crate's codec-generic Annex B NAL unit splitter and mirrors the
+/// Reuses the crate's codec-generic NAL unit splitter and mirrors the
 /// structure of [`super::h264::ParserH264`].
 #[derive(Default)]
-pub(crate) struct ParserH265 {
+pub struct ParserH265 {
     nalu_splitter: NALUSplitter,
     nal_parser: NalParserH265,
     au_splitter: AuSplitterH265,
 }
 
 impl ParserH265 {
-    pub(crate) fn new() -> Self {
+    #[allow(dead_code)]
+    pub fn new() -> Self {
         Self::default()
     }
 
-    /// Feeds an Annex B byte chunk into the parser and returns any completed
-    /// access units.
-    pub(crate) fn parse(
+    pub fn with_options(options: ParserOptionsH265) -> Self {
+        Self {
+            nalu_splitter: NALUSplitter::new_h265(options.input_format),
+            ..Self::default()
+        }
+    }
+
+    /// Feeds a byte chunk in the configured input format into the parser and
+    /// returns any completed access units.
+    pub fn parse(
         &mut self,
         bytes: &[u8],
         pts: Option<u64>,
@@ -87,7 +122,7 @@ impl ParserH265 {
     }
 
     /// Flushes any buffered NAL units and final access unit at end-of-stream.
-    pub(crate) fn flush(&mut self) -> Result<Vec<AccessUnitH265>, ParserErrorH265> {
+    pub fn flush(&mut self) -> Result<Vec<AccessUnitH265>, ParserErrorH265> {
         let nalus = self.nalu_splitter.flush();
         let mut access_units = Vec::new();
 
@@ -105,6 +140,7 @@ impl ParserH265 {
         Ok(access_units)
     }
 
+    #[cfg_attr(not(test), expect(dead_code))]
     pub(crate) fn nal_parser(&self) -> &NalParserH265 {
         &self.nal_parser
     }

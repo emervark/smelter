@@ -18,7 +18,7 @@ use crate::{
         error::{OSStatusExt, VTDecoderError},
     },
     device::{ColorRange, ColorSpace},
-    frame_sorter::{DecodeResult, DecodeResultMetadata},
+    frame_sorter::{DecodeResult, DecodeResultMetadata, FrameFlushBehavior},
     parameters::DecoderUsage,
     parser::reference_manager::DecodeInformation,
 };
@@ -94,11 +94,18 @@ impl VTDecoder {
             pts: decode_info.pts,
             pic_order_cnt: decode_info.picture_info.PicOrderCnt_for_decoding[0],
             max_num_reorder_frames: decode_info.max_num_reorder_frames,
-            is_idr,
+            flush_behavior: if is_idr {
+                FrameFlushBehavior::FlushAndEmitImmediately
+            } else {
+                FrameFlushBehavior::None
+            },
             color_space: ColorSpace::from(&sps.sps),
             color_range: ColorRange::from(&sps.sps),
             cropped_width,
             cropped_height,
+            crop_offset_x: 0,
+            crop_offset_y: 0,
+            output_frame: true,
         };
 
         let Some(session) = self.session.as_ref() else {

@@ -1,54 +1,52 @@
-use std::{cmp, collections::HashMap, sync::Arc};
+use std::sync::Arc;
 
 use ash::vk;
-use h264_reader::nal::{pps::PicParameterSet, sps::SeqParameterSet};
 
 use crate::backends::vulkan::{
     VulkanDevice,
-    codec::h264::{
-        H264Codec, H264VkParameters,
-        parameters::{
-            H264DecodeProfileInfo, VkH264PictureParameterSet, VkH264SequenceParameterSet,
-        },
-    },
+    codec::{DecodeCodec, ParameterSetUpdate},
     vulkan_decoder::VulkanDecoderError,
-    wrappers::{Device, VideoSessionParameters},
+    wrappers::{Device, ProfileInfo, VideoSessionParameters},
 };
 
-/// Since `VideoSessionParameters` can only add sps and pps values (inserting sps or pps with an
-/// existing id is prohibited), this is an abstraction which provides the capability to replace an
-/// existing sps or pps.
-pub(crate) struct VideoSessionParametersManager {
+/// Since `VideoSessionParameters` can only add new parameter set entries (inserting an entry with
+/// an existing key is prohibited), this abstraction stores owned parameter sets and recreates the
+/// Vulkan session parameters object via `videoSessionParametersTemplate` when an existing key is
+/// replaced.
+pub(crate) struct VideoSessionParametersManager<C: DecodeCodec> {
     pub(crate) parameters: Arc<VideoSessionParameters>,
-    sps: HashMap<u8, VkH264SequenceParameterSet>,
-    pps: HashMap<(u8, u8), VkH264PictureParameterSet>,
+    store: C::ParameterSetStore,
     device: Arc<Device>,
     session: vk::VideoSessionKHR,
     update_sequence_count: u32,
 }
 
-impl VideoSessionParametersManager {
-    pub(crate) fn new(
+impl<C: DecodeCodec> VideoSessionParametersManager<C> {
+    pub(crate) fn new_with_store(
         vulkan_ctx: &VulkanDevice,
         session: vk::VideoSessionKHR,
+        store: C::ParameterSetStore,
     ) -> Result<Self, VulkanDecoderError> {
+        let initial = C::all_vk_parameters(&store);
+        let parameters = Arc::new(VideoSessionParameters::new::<C>(
+            vulkan_ctx.device.clone(),
+            session,
+            initial,
+            None,
+            None,
+        )?);
+
         Ok(Self {
-            parameters: Arc::new(VideoSessionParameters::new::<H264Codec>(
-                vulkan_ctx.device.clone(),
-                session,
-                H264VkParameters {
-                    sps: Vec::new(),
-                    pps: Vec::new(),
-                },
-                None,
-                None,
-            )?),
-            sps: HashMap::new(),
-            pps: HashMap::new(),
+            parameters,
+            store,
             device: vulkan_ctx.device.clone(),
             session,
             update_sequence_count: 0,
         })
+    }
+
+    pub(crate) fn store(&self) -> &C::ParameterSetStore {
+        &self.store
     }
 
     pub(crate) fn parameters(&self) -> vk::VideoSessionParametersKHR {
@@ -63,14 +61,13 @@ impl VideoSessionParametersManager {
             return Ok(());
         }
         self.session = session;
+        self.update_sequence_count = 0;
 
-        let sps = self.sps.values().map(|sps| sps.sps).collect::<Vec<_>>();
-        let pps = self.pps.values().map(|pps| pps.pps).collect::<Vec<_>>();
-
-        self.parameters = Arc::new(VideoSessionParameters::new::<H264Codec>(
+        let all_params = C::all_vk_parameters(&self.store);
+        self.parameters = Arc::new(VideoSessionParameters::new::<C>(
             self.device.clone(),
             session,
-            H264VkParameters { sps, pps },
+            all_params,
             None,
             None,
         )?);
@@ -78,79 +75,67 @@ impl VideoSessionParametersManager {
         Ok(())
     }
 
-    // it is probably not optimal to insert sps and pps searately. this could be optimized, so that
-    // the insertion happens lazily when the parameters are bound to a session.
-    pub(crate) fn put_sps(&mut self, sps: &SeqParameterSet) -> Result<(), VulkanDecoderError> {
-        let key = sps.seq_parameter_set_id.id();
-        match self.sps.entry(key) {
-            std::collections::hash_map::Entry::Occupied(mut e) => {
-                e.insert(sps.into());
-                self.recreate_parameters(vec![self.sps[&key].sps], Vec::new())
+    pub(crate) fn put_parameter_set(
+        &mut self,
+        param: C::ParameterSet,
+    ) -> Result<(), VulkanDecoderError> {
+        let update = C::insert_parameter_set(&mut self.store, param)?;
+        match update {
+            ParameterSetUpdate::Unchanged => Ok(()),
+            ParameterSetUpdate::Add(vk_params) => {
+                self.update_sequence_count += 1;
+                self.parameters
+                    .add::<C>(vk_params, self.update_sequence_count)?;
+                Ok(())
             }
-            std::collections::hash_map::Entry::Vacant(e) => {
-                e.insert(sps.into());
-                self.add_parameters(&[self.sps[&key].sps], &[])
+            ParameterSetUpdate::Replace(vk_params) => {
+                self.update_sequence_count = 0;
+                self.parameters = Arc::new(VideoSessionParameters::new::<C>(
+                    self.device.clone(),
+                    self.session,
+                    vk_params,
+                    Some(&self.parameters),
+                    None,
+                )?);
+                Ok(())
             }
         }
-    }
-
-    pub(crate) fn put_pps(&mut self, pps: &PicParameterSet) -> Result<(), VulkanDecoderError> {
-        let key = (pps.seq_parameter_set_id.id(), pps.pic_parameter_set_id.id());
-        match self.pps.entry(key) {
-            std::collections::hash_map::Entry::Occupied(mut e) => {
-                e.insert(pps.into());
-                self.recreate_parameters(Vec::new(), vec![self.pps[&key].pps])
-            }
-
-            std::collections::hash_map::Entry::Vacant(e) => {
-                e.insert(pps.into());
-                self.add_parameters(&[], &[self.pps[&key].pps])
-            }
-        }
-    }
-
-    fn add_parameters(
-        &mut self,
-        sps: &[vk::native::StdVideoH264SequenceParameterSet],
-        pps: &[vk::native::StdVideoH264PictureParameterSet],
-    ) -> Result<(), VulkanDecoderError> {
-        self.update_sequence_count += 1;
-        self.parameters.add(sps, pps, self.update_sequence_count)?;
-        Ok(())
-    }
-
-    fn recreate_parameters(
-        &mut self,
-        initial_sps: Vec<vk::native::StdVideoH264SequenceParameterSet>,
-        initial_pps: Vec<vk::native::StdVideoH264PictureParameterSet>,
-    ) -> Result<(), VulkanDecoderError> {
-        self.update_sequence_count = 0;
-        self.parameters = Arc::new(VideoSessionParameters::new::<H264Codec>(
-            self.device.clone(),
-            self.session,
-            H264VkParameters {
-                sps: initial_sps,
-                pps: initial_pps,
-            },
-            Some(&self.parameters),
-            None,
-        )?);
-        Ok(())
     }
 }
 
-#[derive(Clone)]
-pub(crate) struct SessionParams<'a> {
+pub(crate) struct SessionParams<'a, C: DecodeCodec> {
     pub(crate) max_coded_extent: vk::Extent2D,
     pub(crate) max_dpb_slots: u32,
     pub(crate) max_active_references: u32,
     pub(crate) max_num_reorder_frames: u64,
-    pub(crate) profile_info: Arc<H264DecodeProfileInfo<'a>>,
+    pub(crate) profile_info: Arc<ProfileInfo<'a>>,
+    pub(crate) profile_key: C::DecodeProfileKey,
     pub(crate) level_idc: u8,
 }
 
-impl SessionParams<'_> {
+impl<C: DecodeCodec> Clone for SessionParams<'_, C> {
+    fn clone(&self) -> Self {
+        Self {
+            max_coded_extent: self.max_coded_extent,
+            max_dpb_slots: self.max_dpb_slots,
+            max_active_references: self.max_active_references,
+            max_num_reorder_frames: self.max_num_reorder_frames,
+            profile_info: self.profile_info.clone(),
+            profile_key: self.profile_key,
+            level_idc: self.level_idc,
+        }
+    }
+}
+
+impl<'a, C: DecodeCodec> SessionParams<'a, C> {
     pub(crate) fn combine(current_params: Self, new_params: Self) -> Self {
+        let (profile_key, profile_info) = C::combine_profile(
+            current_params.profile_key,
+            current_params.profile_info,
+            new_params.profile_key,
+            new_params.profile_info,
+        );
+
         Self {
             max_coded_extent: vk::Extent2D {
                 width: u32::max(
@@ -169,11 +154,8 @@ impl SessionParams<'_> {
             ),
             // max_num_reorder_frames has to come from the new_params
             max_num_reorder_frames: new_params.max_num_reorder_frames,
-            profile_info: cmp::max_by(
-                current_params.profile_info,
-                new_params.profile_info,
-                |p1, p2| p1.profile_idc.cmp(&p2.profile_idc),
-            ),
+            profile_info,
+            profile_key,
             level_idc: u8::max(current_params.level_idc, new_params.level_idc),
         }
     }
@@ -182,6 +164,7 @@ impl SessionParams<'_> {
         self.max_coded_extent.width >= new_params.max_coded_extent.width
             && self.max_coded_extent.height >= new_params.max_coded_extent.height
             && self.max_dpb_slots >= new_params.max_dpb_slots
-            && self.profile_info.profile_idc >= new_params.profile_info.profile_idc
+            && self.max_active_references >= new_params.max_active_references
+            && C::is_profile_compatible(&self.profile_key, &new_params.profile_key)
     }
 }

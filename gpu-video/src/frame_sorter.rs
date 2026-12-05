@@ -5,18 +5,38 @@ use crate::{
     device::{ColorRange, ColorSpace},
 };
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum FrameFlushBehavior {
+    /// Normal picture: push into the reorder heap and emit while `len > max_num_reorder_frames`.
+    #[default]
+    None,
+    /// Flush all prior buffered frames in POC order, then emit this frame immediately
+    /// (H.264 IDR, H.265 `IDR_N_LP` / `BLA_N_LP`).
+    FlushAndEmitImmediately,
+    /// Flush all prior buffered frames in POC order, then push this frame into the reorder heap
+    /// so subsequent RADL leading pictures with smaller POC can precede it
+    /// (H.265 `IDR_W_RADL`, `BLA_W_RADL`, `BLA_W_LP`, `CRA` with `NoRaslOutputFlag == 1`).
+    FlushBeforePush,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct DecodeResultMetadata {
     pub(crate) pts: Option<u64>,
     pub(crate) pic_order_cnt: i32,
     pub(crate) max_num_reorder_frames: u64,
-    pub(crate) is_idr: bool,
+    pub(crate) flush_behavior: FrameFlushBehavior,
     pub(crate) color_space: ColorSpace,
     pub(crate) color_range: ColorRange,
     #[cfg_attr(video_toolbox, expect(dead_code))]
     pub(crate) cropped_width: u32,
     #[cfg_attr(video_toolbox, expect(dead_code))]
     pub(crate) cropped_height: u32,
+    #[cfg_attr(video_toolbox, expect(dead_code))]
+    pub(crate) crop_offset_x: u32,
+    #[cfg_attr(video_toolbox, expect(dead_code))]
+    pub(crate) crop_offset_y: u32,
+    #[cfg_attr(video_toolbox, expect(dead_code))]
+    pub(crate) output_frame: bool,
 }
 
 pub(crate) struct DecodeResult<T> {
@@ -77,22 +97,38 @@ impl<T> Default for FrameSorter<T> {
 impl<T> FrameSorter<T> {
     pub(crate) fn put(&mut self, frame: DecodeResult<T>) -> Vec<OutputFrame<T>> {
         let max_num_reorder_frames = frame.metadata.max_num_reorder_frames as usize;
-        let is_idr = frame.metadata.is_idr;
+        let flush_behavior = frame.metadata.flush_behavior;
         let mut result = Vec::new();
 
-        if is_idr {
-            while !self.frames.is_empty() {
-                let frame = self.frames.pop().unwrap();
+        match flush_behavior {
+            FrameFlushBehavior::FlushAndEmitImmediately => {
+                while let Some(prior) = self.frames.pop() {
+                    result.push(prior.into());
+                }
+
                 result.push(frame.into());
             }
+            FrameFlushBehavior::FlushBeforePush => {
+                while let Some(prior) = self.frames.pop() {
+                    result.push(prior.into());
+                }
 
-            result.push(frame.into());
-        } else {
-            self.frames.push(frame);
+                self.frames.push(frame);
 
-            while self.frames.len() > max_num_reorder_frames {
-                let frame = self.frames.pop().unwrap();
-                result.push(frame.into());
+                while self.frames.len() > max_num_reorder_frames {
+                    if let Some(next) = self.frames.pop() {
+                        result.push(next.into());
+                    }
+                }
+            }
+            FrameFlushBehavior::None => {
+                self.frames.push(frame);
+
+                while self.frames.len() > max_num_reorder_frames {
+                    if let Some(next) = self.frames.pop() {
+                        result.push(next.into());
+                    }
+                }
             }
         }
 

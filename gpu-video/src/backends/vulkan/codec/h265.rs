@@ -11,11 +11,13 @@ use crate::{
         },
     },
     backends::vulkan::vulkan_device::caps::{
-        NativeEncodeCapabilities, NativeEncodeH265Capabilities,
+        NativeDecodeCapabilities, NativeDecodeH265Capabilities, NativeEncodeCapabilities,
+        NativeEncodeH265Capabilities,
     },
     parameters::ProfileH265,
 };
 
+pub(crate) mod decode;
 pub(crate) mod encode;
 pub(crate) mod parameters;
 
@@ -54,19 +56,26 @@ impl Codec for H265Codec {
     fn decode_parameters_add_info<'a: 'b, 'b>(
         parameters: &'b Self::VkParameters<'a>,
     ) -> Self::VideoDecodeSessionParametersAddInfo<'b> {
-        vk::VideoDecodeH265SessionParametersAddInfoKHR::default()
-            .std_vp_ss(&parameters.vps)
-            .std_sp_ss(&parameters.sps)
-            .std_pp_ss(&parameters.pps)
+        let mut info = vk::VideoDecodeH265SessionParametersAddInfoKHR::default();
+        if !parameters.vps.is_empty() {
+            info = info.std_vp_ss(&parameters.vps);
+        }
+        if !parameters.sps.is_empty() {
+            info = info.std_sp_ss(&parameters.sps);
+        }
+        if !parameters.pps.is_empty() {
+            info = info.std_pp_ss(&parameters.pps);
+        }
+        info
     }
 
     fn decode_parameters_create_info<'a: 'b, 'b>(
         add_info: &'b Self::VideoDecodeSessionParametersAddInfo<'a>,
     ) -> Self::VideoDecodeSessionParametersCreateInfo<'b> {
         vk::VideoDecodeH265SessionParametersCreateInfoKHR::default()
-            .max_std_vps_count(32)
-            .max_std_sps_count(32)
-            .max_std_pps_count(32)
+            .max_std_vps_count(16)
+            .max_std_sps_count(16)
+            .max_std_pps_count(64)
             .parameters_add_info(add_info)
     }
 
@@ -95,6 +104,7 @@ impl CodecCapabilities for H265Codec {
     type CodecSpecificEncodeCapabilities<'a> = vk::VideoEncodeH265CapabilitiesKHR<'a>;
     type CodecSpecificEncodeQualityLevelProperties<'a> =
         vk::VideoEncodeH265QualityLevelPropertiesKHR<'a>;
+    type NativeDecodeCodecCapabilities = NativeDecodeH265Capabilities;
     type NativeEncodeCodecCapabilities = NativeEncodeH265Capabilities;
 
     fn static_decode_capabilities<'a>(
@@ -125,6 +135,12 @@ impl CodecCapabilities for H265Codec {
             _marker: Default::default(),
             ..*codec_qlp
         }
+    }
+
+    fn decode_codec_capabilities(
+        capabilities: &NativeDecodeCapabilities,
+    ) -> Option<&Self::NativeDecodeCodecCapabilities> {
+        capabilities.h265.as_ref()
     }
 
     fn encode_codec_capabilities(

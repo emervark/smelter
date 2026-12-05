@@ -3,12 +3,12 @@ use std::sync::{Arc, Mutex};
 use ash::vk;
 
 use crate::backends::vulkan::{
-    codec::h264::parameters::H264DecodeProfileInfo,
+    codec::DecodeCodec,
     vulkan_decoder::VulkanDecoderError,
     vulkan_device::DecodingDevice,
     wrappers::{
         CodingImageBundle, DecodedPicturesBuffer, Image, ImageLayoutTracker, ImageWithView,
-        OpenCommandBuffer,
+        OpenCommandBuffer, ProfileInfo,
     },
 };
 
@@ -42,11 +42,11 @@ impl<'a> DecodingImages<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn new(
-        decoding_device: &DecodingDevice,
+    pub(crate) fn new<C: DecodeCodec>(
+        decoding_device: &DecodingDevice<C>,
         command_buffer: &mut OpenCommandBuffer,
         image_tracker: Arc<Mutex<ImageLayoutTracker>>,
-        profile: &H264DecodeProfileInfo,
+        profile: &ProfileInfo,
         dpb_format: &vk::VideoFormatPropertiesKHR<'a>,
         dst_format: &Option<vk::VideoFormatPropertiesKHR<'a>>,
         max_coded_extent: vk::Extent2D,
@@ -65,18 +65,34 @@ impl<'a> DecodingImages<'a> {
 
         let queue_indices = [
             additional_queue_index,
-            decoding_device.h264_decode_queues.family_index as u32,
+            decoding_device.decode_queues.family_index as u32,
         ];
+
+        let video_caps = &decoding_device.profile_capabilities.video_capabilities;
+        let granularity = video_caps.picture_access_granularity;
+        let align_w = granularity.width.max(1);
+        let align_h = granularity.height.max(1);
+        let max_cap = video_caps.max_coded_extent;
+        let image_extent = vk::Extent2D {
+            width: max_coded_extent
+                .width
+                .next_multiple_of(align_w)
+                .min(max_cap.width.max(max_coded_extent.width)),
+            height: max_coded_extent
+                .height
+                .next_multiple_of(align_h)
+                .min(max_cap.height.max(max_coded_extent.height)),
+        };
 
         let dpb = DecodedPicturesBuffer::new(
             decoding_device,
             command_buffer,
             image_tracker.clone(),
             false,
-            &profile.profile_info.profile_info,
+            &profile.profile_info,
             dpb_image_usage,
             dpb_format,
-            max_coded_extent,
+            image_extent,
             max_dpb_slots,
             if dst_format.is_some() {
                 None
@@ -97,10 +113,10 @@ impl<'a> DecodingImages<'a> {
                     command_buffer,
                     image_tracker,
                     &dst_format,
-                    max_coded_extent,
+                    image_extent,
                     dst_image_usage,
                     false,
-                    &profile.profile_info.profile_info,
+                    &profile.profile_info,
                     1,
                     Some(&queue_indices),
                     vk::ImageLayout::VIDEO_DECODE_DST_KHR,
@@ -108,7 +124,10 @@ impl<'a> DecodingImages<'a> {
             })
             .transpose()?;
 
-        Ok(Self { dpb, dst_image })
+        let mut images = Self { dpb, dst_image };
+        images.update_coded_extent(max_coded_extent)?;
+
+        Ok(images)
     }
 
     #[allow(dead_code)]

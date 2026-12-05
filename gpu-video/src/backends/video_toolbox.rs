@@ -123,6 +123,14 @@ impl CoreVideoDeviceBackend for VTDevice {
         })
     }
 
+    fn create_bytes_decoder_h265(
+        self: Arc<Self>,
+        _parameters: crate::device::DecoderParametersH265,
+        _on_frame_callback: Box<dyn FnMut(OutputFrame<RawFrameData>) + Send>,
+    ) -> Result<crate::BytesDecoderH265, crate::VideoDecoderError> {
+        Err(crate::VideoDecoderError::DecoderUnsupported)
+    }
+
     fn create_bytes_encoder_h264(
         self: Arc<Self>,
         parameters: crate::device::EncoderParametersH264,

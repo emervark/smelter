@@ -10,7 +10,7 @@ use thiserror::Error;
 pub(crate) const MAX_SLICE_HEADER_RBSP_BYTES: usize = 4096;
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
-pub(crate) enum BitstreamError {
+pub enum BitstreamError {
     #[error("unexpected end of RBSP bitstream")]
     UnexpectedEof,
 
@@ -200,6 +200,7 @@ impl<'a> BitReader<'a> {
     }
 
     /// Advances to the next byte boundary if not already byte-aligned.
+    #[allow(dead_code)]
     pub(crate) fn byte_align(&mut self) -> Result<(), BitstreamError> {
         let rem = self.bit_pos % 8;
         if rem != 0 {
@@ -226,6 +227,7 @@ impl<'a> BitReader<'a> {
     ///
     /// Returns `true` if there is unread RBSP data before the final
     /// `rbsp_stop_one_bit` of `rbsp_trailing_bits()`.
+    #[allow(dead_code)]
     pub(crate) fn more_rbsp_data(&self) -> bool {
         if self.bit_pos >= self.total_bits {
             return false;

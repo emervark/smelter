@@ -141,6 +141,7 @@ impl NalUnitType {
     }
 
     /// Returns `true` if this is a VCL NAL unit (`nal_unit_type <= 31`).
+    #[allow(dead_code)]
     pub(crate) fn is_vcl(self) -> bool {
         self.raw() <= 31
     }
@@ -162,11 +163,13 @@ impl NalUnitType {
     }
 
     /// Returns `true` if this is a BLA picture (`BLA_W_LP`, `BLA_W_RADL`, or `BLA_N_LP`).
+    #[allow(dead_code)]
     pub(crate) fn is_bla(self) -> bool {
         matches!(self, Self::BlaWLp | Self::BlaWRadl | Self::BlaNLp)
     }
 
     /// Returns `true` if this is a CRA picture (`CRA_NUT`).
+    #[allow(dead_code)]
     pub(crate) fn is_cra(self) -> bool {
         matches!(self, Self::CraNut)
     }

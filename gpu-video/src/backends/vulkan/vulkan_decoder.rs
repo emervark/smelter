@@ -3,36 +3,99 @@ use tracing::error;
 
 use std::sync::Arc;
 
-use h264_reader::nal::{pps::PicParameterSet, sps::SeqParameterSet};
 use rustc_hash::FxHashMap;
+pub(crate) use session_resources::SessionParams;
 use session_resources::VideoSessionResources;
 
 use crate::{
-    ParserErrorH264, RawFrameData, ReferenceManagementError, VideoBackendError,
+    ParserErrorH264, ParserErrorH265, RawFrameData, ReferenceManagementError, VideoBackendError,
     backends::vulkan::{
         VulkanCommonError,
-        codec::h264::parameters::SeqParameterSetExt,
+        codec::{
+            DecodeCodec,
+            h264::{H264Codec, decode::H264ParameterSet},
+            h265::{H265Codec, decode::H265ParameterSet},
+        },
         vulkan_device::{DecodingDevice, queues::SubmitSync},
         wrappers::*,
     },
     decoders::VideoDecoderError,
-    device::{ColorRange, ColorSpace},
     frame_sorter::{DecodeResult, DecodeResultMetadata},
     parameters::DecoderUsage,
     parser::{
-        decoder_instructions::DecoderInstruction,
-        reference_manager::{DecodeInformation, ReferenceId},
+        decoder_instructions::DecoderInstruction, h265::reference_manager::DecoderInstructionH265,
+        reference_manager::ReferenceId,
     },
 };
 
 pub mod decoders_h264;
+pub mod decoders_h265;
 mod session_resources;
 
-pub struct VulkanDecoder<'a> {
-    video_session_resources: Option<VideoSessionResources<'a>>,
+pub(crate) enum VulkanDecodeInstruction<C: DecodeCodec> {
+    Decode {
+        decode_info: C::DecodeInfo,
+        reference_id: ReferenceId,
+        reset_session: bool,
+    },
+    Drop {
+        reference_ids: Vec<ReferenceId>,
+    },
+    ParameterSet(C::ParameterSet),
+}
+
+impl From<DecoderInstruction> for VulkanDecodeInstruction<H264Codec> {
+    fn from(instruction: DecoderInstruction) -> Self {
+        match instruction {
+            DecoderInstruction::Decode {
+                decode_info,
+                reference_id,
+            } => Self::Decode {
+                decode_info,
+                reference_id,
+                reset_session: false,
+            },
+            DecoderInstruction::Idr {
+                decode_info,
+                reference_id,
+            } => Self::Decode {
+                decode_info,
+                reference_id,
+                reset_session: true,
+            },
+            DecoderInstruction::Drop { reference_ids } => Self::Drop { reference_ids },
+            DecoderInstruction::Sps { sps, .. } => Self::ParameterSet(H264ParameterSet::Sps(sps)),
+            DecoderInstruction::Pps { pps, .. } => Self::ParameterSet(H264ParameterSet::Pps(pps)),
+        }
+    }
+}
+
+impl From<DecoderInstructionH265> for VulkanDecodeInstruction<H265Codec> {
+    fn from(instruction: DecoderInstructionH265) -> Self {
+        match instruction {
+            DecoderInstructionH265::Vps(vps) => Self::ParameterSet(H265ParameterSet::Vps(vps)),
+            DecoderInstructionH265::Sps(sps) => Self::ParameterSet(H265ParameterSet::Sps(sps)),
+            DecoderInstructionH265::Pps(pps) => Self::ParameterSet(H265ParameterSet::Pps(pps)),
+            DecoderInstructionH265::Drop { reference_ids } => Self::Drop { reference_ids },
+            DecoderInstructionH265::Decode {
+                decode_info,
+                reference_id,
+                reset_session,
+            } => Self::Decode {
+                decode_info,
+                reference_id,
+                reset_session,
+            },
+        }
+    }
+}
+
+pub(crate) struct VulkanDecoder<'a, C: DecodeCodec> {
+    video_session_resources: Option<VideoSessionResources<'a, C>>,
+    pre_session_parameters: C::ParameterSetStore,
     pub(crate) tracker: DecoderTracker,
     reference_id_to_dpb_slot_index: FxHashMap<ReferenceId, usize>,
-    decoding_device: Arc<DecodingDevice>,
+    decoding_device: Arc<DecodingDevice<C>>,
     usage_info: vk::VideoDecodeUsageInfoKHR<'a>,
     image_modifiers: ImageModifiers,
     decode_query_pool_size: u32,
@@ -40,7 +103,7 @@ pub struct VulkanDecoder<'a> {
     wgpu_wait_semaphore: Option<Arc<WgpuQueueWaitSemaphore>>,
 }
 
-impl<'a> Drop for VulkanDecoder<'a> {
+impl<C: DecodeCodec> Drop for VulkanDecoder<'_, C> {
     fn drop(&mut self) {
         if let Err(err) = self.tracker.semaphore_tracker.wait(u64::MAX) {
             error!("Failed to wait for decoder submission: {err}");
@@ -48,9 +111,9 @@ impl<'a> Drop for VulkanDecoder<'a> {
     }
 }
 
-impl VulkanDecoder<'_> {
+impl<C: DecodeCodec> VulkanDecoder<'_, C> {
     pub(crate) fn new(
-        decoding_device: Arc<DecodingDevice>,
+        decoding_device: Arc<DecodingDevice<C>>,
         usage_flags: crate::parameters::DecoderUsage,
         image_modifiers: ImageModifiers,
         decode_query_pool_size: u32,
@@ -62,7 +125,7 @@ impl VulkanDecoder<'_> {
             )?,
             decode: CommandBufferPool::new(
                 decoding_device.vulkan_device.clone(),
-                decoding_device.h264_decode_queues.family_index,
+                decoding_device.decode_queues.family_index,
             )?,
         };
 
@@ -78,6 +141,7 @@ impl VulkanDecoder<'_> {
         Ok(Self {
             decoding_device,
             video_session_resources: None,
+            pre_session_parameters: C::ParameterSetStore::default(),
             tracker,
             reference_id_to_dpb_slot_index: Default::default(),
             usage_info,
@@ -89,150 +153,120 @@ impl VulkanDecoder<'_> {
     }
 }
 
-impl<'a> VulkanDecoder<'a> {
+impl<'a, C: DecodeCodec> VulkanDecoder<'a, C> {
     pub(crate) fn decode<'b>(
         &'b mut self,
-        instruction: DecoderInstruction,
-    ) -> Result<Option<DecodeSubmission<'b, 'a>>, VulkanDecoderError> {
+        instruction: VulkanDecodeInstruction<C>,
+    ) -> Result<Option<DecodeSubmission<'b, 'a, C>>, VulkanDecoderError> {
         match instruction {
-            DecoderInstruction::Decode {
+            VulkanDecodeInstruction::Decode {
                 decode_info,
                 reference_id,
+                reset_session,
             } => {
                 return self
-                    .process_reference_frame(&decode_info, reference_id)
+                    .do_decode(&decode_info, reference_id, reset_session)
                     .map(Option::Some);
             }
 
-            DecoderInstruction::Idr {
-                decode_info,
-                reference_id,
-            } => {
-                return self
-                    .process_idr(&decode_info, reference_id)
-                    .map(Option::Some);
-            }
-
-            DecoderInstruction::Drop { reference_ids } => {
+            VulkanDecodeInstruction::Drop { reference_ids } => {
                 for reference_id in reference_ids {
                     match self.reference_id_to_dpb_slot_index.remove(&reference_id) {
-                        Some(dpb_idx) => self
-                            .video_session_resources
-                            .as_mut()
-                            .map(|s| s.free_reference_picture(dpb_idx)),
+                        Some(dpb_idx) => {
+                            if let Some(session) = self.video_session_resources.as_mut() {
+                                session.free_reference_picture(dpb_idx);
+                            }
+                        }
                         None => return Err(VulkanDecoderError::NonExistentReferenceRequested),
                     };
                 }
             }
 
-            DecoderInstruction::Sps { sps, .. } => self.process_sps(sps)?,
-
-            DecoderInstruction::Pps { pps, .. } => self.process_pps(pps)?,
+            VulkanDecodeInstruction::ParameterSet(param) => self.process_parameter_set(param)?,
         }
 
         Ok(None)
     }
 
-    fn process_sps(&mut self, sps: SeqParameterSet) -> Result<(), VulkanDecoderError> {
+    fn process_parameter_set(&mut self, param: C::ParameterSet) -> Result<(), VulkanDecoderError> {
         match self.video_session_resources.as_mut() {
-            Some(session) => session.process_sps(sps, self.usage_info)?,
+            Some(session) => session.process_parameter_set(param, self.usage_info)?,
             None => {
-                self.video_session_resources = Some(VideoSessionResources::new_from_sps(
-                    &self.decoding_device,
-                    self.tracker.command_buffer_pools.decode.begin_buffer()?,
-                    sps,
-                    self.usage_info,
-                    &mut self.tracker,
-                    self.image_modifiers,
-                    self.decode_query_pool_size,
-                )?)
+                if C::requires_existing_session(&param) {
+                    return Err(VulkanDecoderError::NoSession);
+                }
+
+                let maybe_session_params =
+                    C::session_params_from_parameter_set(&param, self.usage_info)?;
+                C::insert_parameter_set(&mut self.pre_session_parameters, param)?;
+
+                if let Some(session_params) = maybe_session_params {
+                    let initial_store = std::mem::take(&mut self.pre_session_parameters);
+                    self.video_session_resources = Some(VideoSessionResources::new(
+                        &self.decoding_device,
+                        self.tracker.command_buffer_pools.decode.begin_buffer()?,
+                        session_params,
+                        initial_store,
+                        &mut self.tracker,
+                        self.image_modifiers,
+                        self.decode_query_pool_size,
+                    )?);
+                }
             }
         }
 
         Ok(())
     }
 
-    fn process_pps(&mut self, pps: PicParameterSet) -> Result<(), VulkanDecoderError> {
-        self.video_session_resources
-            .as_mut()
-            .ok_or(VulkanDecoderError::NoSession)?
-            .process_pps(pps)?;
-
-        Ok(())
-    }
-
-    fn process_idr<'b>(
-        &'b mut self,
-        decode_information: &DecodeInformation,
-        reference_id: ReferenceId,
-    ) -> Result<DecodeSubmission<'b, 'a>, VulkanDecoderError> {
-        self.do_decode(decode_information, reference_id, true, true)
-    }
-
-    fn process_reference_frame<'b>(
-        &'b mut self,
-        decode_information: &DecodeInformation,
-        reference_id: ReferenceId,
-    ) -> Result<DecodeSubmission<'b, 'a>, VulkanDecoderError> {
-        self.do_decode(decode_information, reference_id, false, true)
-    }
-
     fn do_decode<'b>(
         &'b mut self,
-        decode_information: &'_ DecodeInformation,
+        decode_information: &C::DecodeInfo,
         reference_id: ReferenceId,
-        is_idr: bool,
-        is_reference: bool,
-    ) -> Result<DecodeSubmission<'b, 'a>, VulkanDecoderError> {
+        reset_session: bool,
+    ) -> Result<DecodeSubmission<'b, 'a, C>, VulkanDecoderError> {
         let video_session_resources = self
             .video_session_resources
             .as_mut()
             .ok_or(VulkanDecoderError::NoSession)?;
 
-        let sps = video_session_resources
-            .sps
-            .get(&decode_information.sps_id)
-            .ok_or(VulkanDecoderError::InvalidInputData(format!(
-                "Unknown SPS id {}",
-                decode_information.sps_id
-            )))?;
+        let picture_meta = C::active_picture_meta(
+            video_session_resources.parameters_manager.store(),
+            decode_information,
+        )?;
 
-        let cropped_extent = sps.size()?;
-        let color_space = ColorSpace::from(sps);
-        let color_range = ColorRange::from(sps);
-
-        if is_idr {
+        if reset_session {
             video_session_resources.ensure_session(
                 &self.decoding_device,
                 self.tracker.command_buffer_pools.decode.begin_buffer()?,
                 &mut self.tracker,
-                sps.coded_size(),
+                picture_meta.coded_extent,
             )?;
         }
 
-        // upload data to a buffer
-        let size = (decode_information.rbsp_bytes.len() as u64).next_multiple_of(
-            self.decoding_device
-                .profile_capabilities
-                .video_capabilities
-                .min_bitstream_buffer_size_alignment,
-        );
+        // upload bitstream data to a buffer
+        let bitstream = C::bitstream_bytes(decode_information);
+        let alignment = self
+            .decoding_device
+            .profile_capabilities
+            .video_capabilities
+            .min_bitstream_buffer_size_alignment
+            .max(1);
+        let size = (bitstream.len() as u64).max(1).next_multiple_of(alignment);
 
         let mut buffer = video_session_resources.decode_buffer_pool.buffer()?;
         buffer.upload_data(
-            &decode_information.rbsp_bytes,
+            bitstream,
             size,
             &video_session_resources.parameters.profile_info,
         )?;
 
-        // decode
-        // IDR - remove all reference picures
-        if is_idr {
+        // Session reset (H.264 IDR, H.265 IRAP with NoRaslOutputFlag=1) drops all prior DPB slots.
+        if reset_session {
             video_session_resources
                 .decoding_images
                 .reset_all_allocations();
 
-            self.reference_id_to_dpb_slot_index = Default::default();
+            self.reference_id_to_dpb_slot_index.clear();
         }
 
         // begin video coding
@@ -306,14 +340,14 @@ impl<'a> VulkanDecoder<'a> {
             query.reset(cmd_buffer.buffer());
         }
 
-        let reference_slots = video_session_resources
+        let begin_reference_slots = video_session_resources
             .decoding_images
             .reference_slot_info();
 
         let begin_info = vk::VideoBeginCodingInfoKHR::default()
             .video_session(video_session_resources.video_session.session)
             .video_session_parameters(video_session_resources.parameters_manager.parameters())
-            .reference_slots(&reference_slots);
+            .reference_slots(&begin_reference_slots);
 
         unsafe {
             self.decoding_device
@@ -323,8 +357,8 @@ impl<'a> VulkanDecoder<'a> {
                 .cmd_begin_video_coding_khr(cmd_buffer.buffer(), &begin_info)
         };
 
-        // IDR - issue the reset command to the video session
-        if is_idr {
+        // Reset the video session on IDR / IRAP(NoRaslOutputFlag=1) or first decode on a fresh session.
+        if reset_session || !video_session_resources.initialized {
             let control_info = vk::VideoCodingControlInfoKHR::default()
                 .flags(vk::VideoCodingControlFlagsKHR::RESET);
 
@@ -335,120 +369,92 @@ impl<'a> VulkanDecoder<'a> {
                     .video_queue_ext
                     .cmd_control_video_coding_khr(cmd_buffer.buffer(), &control_info)
             };
+            video_session_resources.initialized = true;
         }
 
-        // allocate a new reference picture and fill out the forms to get it set up
+        // Allocate a DPB slot for the current picture and fill its setup slot info.
         let new_reference_slot_index = video_session_resources
             .decoding_images
             .allocate_reference_picture()?;
 
-        let new_reference_slot_std_reference_info = decode_information.picture_info.into();
-        let mut new_reference_slot_dpb_slot_info = vk::VideoDecodeH264DpbSlotInfoKHR::default()
-            .std_reference_info(&new_reference_slot_std_reference_info);
+        let new_reference_slot_std_reference_info = C::setup_reference_info(decode_information);
+        let mut new_reference_slot_dpb_slot_info =
+            C::dpb_slot_info(&new_reference_slot_std_reference_info);
 
         let new_reference_slot_video_picture_resource_info = video_session_resources
             .decoding_images
             .video_resource_info(new_reference_slot_index)
-            .unwrap();
+            .ok_or(VulkanDecoderError::NonExistentReferenceRequested)?;
 
         let setup_reference_slot = vk::VideoReferenceSlotInfoKHR::default()
             .picture_resource(new_reference_slot_video_picture_resource_info)
             .slot_index(new_reference_slot_index as i32)
             .push_next(&mut new_reference_slot_dpb_slot_info);
 
-        // prepare the reference list
-        let reference_slots = video_session_resources
-            .decoding_images
-            .reference_slot_info();
+        // Prepare the active reference slots list, picture info, and issue the decode command
+        // in an inner scope so all Vulkan borrow-checked slices drop before returning `self`.
+        let (target_image, target_layer) = {
+            let reference_slots = video_session_resources
+                .decoding_images
+                .reference_slot_info();
 
-        let references_std_ref_info = Self::prepare_references_std_ref_info(decode_information);
+            let references = C::reference_pictures(decode_information);
+            let mut references_dpb_slot_info: Vec<C::DpbSlotInfo<'_>> = references
+                .iter()
+                .map(|(_, ref_info)| C::dpb_slot_info(ref_info))
+                .collect();
 
-        let mut references_dpb_slot_info =
-            Self::prepare_references_dpb_slot_info(&references_std_ref_info);
+            let pic_reference_slots = Self::prepare_reference_list_slot_info(
+                &self.reference_id_to_dpb_slot_index,
+                &reference_slots,
+                &references,
+                &mut references_dpb_slot_info,
+            )?;
 
-        let pic_reference_slots = Self::prepare_reference_list_slot_info(
-            &self.reference_id_to_dpb_slot_index,
-            &reference_slots,
-            &mut references_dpb_slot_info,
-            decode_information,
-        )?;
+            // Prepare codec-specific picture info (including DPB slot indices for HEVC RPS).
+            let picture_info_data = C::picture_info_data(
+                decode_information,
+                reset_session,
+                &self.reference_id_to_dpb_slot_index,
+            )?;
+            let mut codec_picture_info = C::picture_info(&picture_info_data);
 
-        // prepare the decode target picture
-        let std_picture_info = vk::native::StdVideoDecodeH264PictureInfo {
-            flags: vk::native::StdVideoDecodeH264PictureInfoFlags {
-                _bitfield_align_1: [],
-                __bindgen_padding_0: [0; 3],
-                _bitfield_1: vk::native::StdVideoDecodeH264PictureInfoFlags::new_bitfield_1(
-                    matches!(
-                        decode_information.header.field_pic,
-                        h264_reader::nal::slice::FieldPic::Field(..)
-                    )
-                    .into(),
-                    is_idr.into(),
-                    is_idr.into(),
-                    0,
-                    is_reference.into(),
-                    0,
-                ),
-            },
-            PicOrderCnt: decode_information.picture_info.PicOrderCnt_for_decoding,
-            seq_parameter_set_id: decode_information.sps_id,
-            pic_parameter_set_id: decode_information.pps_id,
-            frame_num: decode_information.header.frame_num,
-            idr_pic_id: decode_information
-                .header
-                .idr_pic_id
-                .map(|a| a as u16)
-                .unwrap_or(0),
-            reserved1: 0,
-            reserved2: 0,
+            let dst_picture_resource_info = video_session_resources
+                .decoding_images
+                .target_picture_resource_info(new_reference_slot_index)
+                .ok_or(VulkanDecoderError::NonExistentReferenceRequested)?;
+
+            // Fill out the final struct and issue the decode command.
+            let decode_info = vk::VideoDecodeInfoKHR::default()
+                .src_buffer(*buffer.buffer)
+                .src_buffer_offset(0)
+                .src_buffer_range(size)
+                .dst_picture_resource(dst_picture_resource_info)
+                .setup_reference_slot(&setup_reference_slot)
+                .reference_slots(&pic_reference_slots)
+                .push_next(&mut codec_picture_info);
+
+            if let Some(query) = result_query.as_ref() {
+                query.begin_query(cmd_buffer.buffer());
+            }
+
+            unsafe {
+                self.decoding_device
+                    .vulkan_device
+                    .device
+                    .video_decode_queue_ext
+                    .cmd_decode_video_khr(cmd_buffer.buffer(), &decode_info)
+            };
+
+            if let Some(query) = result_query.as_ref() {
+                query.end_query(cmd_buffer.buffer());
+            }
+
+            // Image and layer used for copying out the decoded picture later.
+            video_session_resources
+                .decoding_images
+                .target_info(new_reference_slot_index)
         };
-
-        let slice_offsets = decode_information
-            .slice_indices
-            .iter()
-            .map(|&x| x as u32)
-            .collect::<Vec<_>>();
-
-        let mut decode_h264_picture_info = vk::VideoDecodeH264PictureInfoKHR::default()
-            .std_picture_info(&std_picture_info)
-            .slice_offsets(&slice_offsets);
-
-        let dst_picture_resource_info = &video_session_resources
-            .decoding_images
-            .target_picture_resource_info(new_reference_slot_index)
-            .unwrap();
-
-        // these 3 variables are for copying the result later
-        let (target_image, target_layer) = video_session_resources
-            .decoding_images
-            .target_info(new_reference_slot_index);
-
-        // fill out the final struct and issue the command
-        let decode_info = vk::VideoDecodeInfoKHR::default()
-            .src_buffer(*buffer.buffer)
-            .src_buffer_offset(0)
-            .src_buffer_range(size)
-            .dst_picture_resource(*dst_picture_resource_info)
-            .setup_reference_slot(&setup_reference_slot)
-            .reference_slots(&pic_reference_slots)
-            .push_next(&mut decode_h264_picture_info);
-
-        if let Some(query) = result_query.as_ref() {
-            query.begin_query(cmd_buffer.buffer());
-        }
-
-        unsafe {
-            self.decoding_device
-                .vulkan_device
-                .device
-                .video_decode_queue_ext
-                .cmd_decode_video_khr(cmd_buffer.buffer(), &decode_info)
-        };
-
-        if let Some(query) = result_query.as_ref() {
-            query.end_query(cmd_buffer.buffer());
-        }
 
         unsafe {
             self.decoding_device
@@ -461,7 +467,7 @@ impl<'a> VulkanDecoder<'a> {
                 )
         };
 
-        self.decoding_device.h264_decode_queues.submit(
+        let decode_wait_value = self.decoding_device.decode_queues.submit(
             cmd_buffer.end()?,
             &mut self.tracker.semaphore_tracker,
             SubmitSync::WaitOnPrevious {
@@ -472,7 +478,7 @@ impl<'a> VulkanDecoder<'a> {
             DecoderTrackerWaitState::Decode,
         )?;
 
-        // after the decode save the new reference picture
+        // After submitting the decode, register the new reference picture's DPB slot.
         self.reference_id_to_dpb_slot_index
             .insert(reference_id, new_reference_slot_index);
 
@@ -491,23 +497,17 @@ impl<'a> VulkanDecoder<'a> {
             input_buffer: Some(buffer),
         };
 
+        let metadata = C::decode_result_metadata(decode_information, reset_session, &picture_meta);
+
         Ok(DecodeSubmission {
             decode_result: DecodeResult {
                 frame: DecodeSubmissionImageInfo {
                     image: target_image,
                     layer: target_layer as u32,
                 },
-                metadata: DecodeResultMetadata {
-                    pic_order_cnt: decode_information.picture_info.PicOrderCnt_for_decoding[0],
-                    max_num_reorder_frames: decode_information.max_num_reorder_frames,
-                    is_idr,
-                    pts: decode_information.pts,
-                    color_space,
-                    color_range,
-                    cropped_width: cropped_extent.width,
-                    cropped_height: cropped_extent.height,
-                },
+                metadata,
             },
+            decode_wait_value,
             result_query,
             in_flight_resources,
             decoder: self,
@@ -530,6 +530,8 @@ impl<'a> VulkanDecoder<'a> {
             height: decode_output.metadata.cropped_height,
             depth: 1,
         };
+        let crop_offset_x = decode_output.metadata.crop_offset_x as i32;
+        let crop_offset_y = decode_output.metadata.crop_offset_y as i32;
 
         let queue_indices = [
             self.decoding_device.queues.transfer.family_index as u32,
@@ -587,7 +589,11 @@ impl<'a> VulkanDecoder<'a> {
                     layer_count: 1,
                     aspect_mask: vk::ImageAspectFlags::PLANE_0,
                 })
-                .src_offset(vk::Offset3D::default())
+                .src_offset(vk::Offset3D {
+                    x: crop_offset_x,
+                    y: crop_offset_y,
+                    z: 0,
+                })
                 .dst_subresource(vk::ImageSubresourceLayers {
                     base_array_layer: 0,
                     mip_level: 0,
@@ -603,7 +609,11 @@ impl<'a> VulkanDecoder<'a> {
                     layer_count: 1,
                     aspect_mask: vk::ImageAspectFlags::PLANE_1,
                 })
-                .src_offset(vk::Offset3D::default())
+                .src_offset(vk::Offset3D {
+                    x: crop_offset_x / 2,
+                    y: crop_offset_y / 2,
+                    z: 0,
+                })
                 .dst_subresource(vk::ImageSubresourceLayers {
                     base_array_layer: 0,
                     mip_level: 0,
@@ -717,46 +727,30 @@ impl<'a> VulkanDecoder<'a> {
             height: decode_output.metadata.cropped_height,
             depth: 1,
         };
+        let crop_offset = vk::Offset2D {
+            x: decode_output.metadata.crop_offset_x as i32,
+            y: decode_output.metadata.crop_offset_y as i32,
+        };
         self.copy_image_to_buffer(
             &decode_output.frame.image,
             extent,
+            crop_offset,
             decode_output.frame.layer,
         )
     }
 
-    fn prepare_references_std_ref_info(
-        decode_information: &DecodeInformation,
-    ) -> Vec<vk::native::StdVideoDecodeH264ReferenceInfo> {
-        decode_information
-            .reference_pictures
-            .iter()
-            .map(|&ref_info| ref_info.into())
-            .collect::<Vec<_>>()
-    }
-
-    fn prepare_references_dpb_slot_info(
-        references_std_ref_info: &[vk::native::StdVideoDecodeH264ReferenceInfo],
-    ) -> Vec<vk::VideoDecodeH264DpbSlotInfoKHR<'_>> {
-        references_std_ref_info
-            .iter()
-            .map(|info| vk::VideoDecodeH264DpbSlotInfoKHR::default().std_reference_info(info))
-            .collect::<Vec<_>>()
-    }
-
-    fn prepare_reference_list_slot_info<'b>(
+    fn prepare_reference_list_slot_info<'b, 'c: 'b>(
         reference_id_to_dpb_slot_index: &FxHashMap<ReferenceId, usize>,
         reference_slots: &'b [vk::VideoReferenceSlotInfoKHR<'b>],
-        references_dpb_slot_info: &'b mut [vk::VideoDecodeH264DpbSlotInfoKHR<'b>],
-        decode_information: &'b DecodeInformation,
+        references: &[(ReferenceId, C::StdReferenceInfo)],
+        references_dpb_slot_info: &'b mut [C::DpbSlotInfo<'c>],
     ) -> Result<Vec<vk::VideoReferenceSlotInfoKHR<'b>>, VulkanDecoderError> {
         let mut pic_reference_slots: Vec<vk::VideoReferenceSlotInfoKHR<'b>> = Vec::new();
-        for (ref_info, dpb_slot_info) in decode_information
-            .reference_pictures
-            .iter()
-            .zip(references_dpb_slot_info.iter_mut())
+        for ((ref_id, _), dpb_slot_info) in
+            references.iter().zip(references_dpb_slot_info.iter_mut())
         {
             let i = *reference_id_to_dpb_slot_index
-                .get(&ref_info.id)
+                .get(ref_id)
                 .ok_or(VulkanDecoderError::NonExistentReferenceRequested)?;
 
             let reference = *reference_slots
@@ -784,6 +778,7 @@ impl<'a> VulkanDecoder<'a> {
         &mut self,
         image: &Image,
         dimensions: vk::Extent3D,
+        crop_offset: vk::Offset2D,
         layer: u32,
     ) -> Result<(Buffer, SemaphoreWaitValue), VulkanDecoderError> {
         let mut cmd_buffer = self.tracker.command_buffer_pools.transfer.begin_buffer()?;
@@ -812,7 +807,11 @@ impl<'a> VulkanDecoder<'a> {
                     base_array_layer: layer,
                     aspect_mask: vk::ImageAspectFlags::PLANE_0,
                 })
-                .image_offset(vk::Offset3D { x: 0, y: 0, z: 0 })
+                .image_offset(vk::Offset3D {
+                    x: crop_offset.x,
+                    y: crop_offset.y,
+                    z: 0,
+                })
                 .image_extent(vk::Extent3D {
                     width: dimensions.width,
                     height: dimensions.height,
@@ -828,7 +827,11 @@ impl<'a> VulkanDecoder<'a> {
                     base_array_layer: layer,
                     aspect_mask: vk::ImageAspectFlags::PLANE_1,
                 })
-                .image_offset(vk::Offset3D { x: 0, y: 0, z: 0 })
+                .image_offset(vk::Offset3D {
+                    x: crop_offset.x / 2,
+                    y: crop_offset.y / 2,
+                    z: 0,
+                })
                 .image_extent(vk::Extent3D {
                     width: dimensions.width / 2,
                     height: dimensions.height / 2,
@@ -875,6 +878,9 @@ pub enum VulkanDecoderError {
     #[error("The device does not support vulkan decoding")]
     VulkanDecoderUnsupported,
 
+    #[error("Unsupported video profile: {0}")]
+    UnsupportedProfile(String),
+
     #[error(
         "A NALU requiring a session received before a session was created (probably before receiving first SPS)"
     )]
@@ -894,6 +900,9 @@ pub enum VulkanDecoderError {
     #[error("H264 parser error: {0}")]
     ParserError(#[from] ParserErrorH264),
 
+    #[error("H265 parser error: {0}")]
+    ParserErrorH265(#[from] ParserErrorH265),
+
     #[error("Reference management error: {0}")]
     ReferenceManagementError(#[from] ReferenceManagementError),
 
@@ -905,10 +914,14 @@ impl From<VulkanDecoderError> for VideoDecoderError {
     fn from(err: VulkanDecoderError) -> Self {
         match err {
             VulkanDecoderError::VulkanDecoderUnsupported => VideoDecoderError::DecoderUnsupported,
+            VulkanDecoderError::UnsupportedProfile(msg) => {
+                VideoDecoderError::UnsupportedProfile(msg)
+            }
             VulkanDecoderError::InvalidInputData(err_msg) => {
                 VideoDecoderError::InvalidInputData(err_msg)
             }
             VulkanDecoderError::ParserError(err) => VideoDecoderError::ParserError(err),
+            VulkanDecoderError::ParserErrorH265(err) => VideoDecoderError::ParserErrorH265(err),
             VulkanDecoderError::ReferenceManagementError(err) => {
                 VideoDecoderError::ReferenceManagementError(err)
             }
@@ -985,14 +998,27 @@ impl Drop for InFlightDecodeResources {
     }
 }
 
-pub(crate) struct DecodeSubmission<'borrow, 'decoder> {
+pub(crate) struct DecodeSubmission<'borrow, 'decoder, C: DecodeCodec> {
     pub(crate) decode_result: DecodeResult<DecodeSubmissionImageInfo>,
-    pub(crate) decoder: &'borrow mut VulkanDecoder<'decoder>,
+    pub(crate) decode_wait_value: SemaphoreWaitValue,
+    pub(crate) decoder: &'borrow mut VulkanDecoder<'decoder, C>,
     pub(crate) result_query: Option<ResultQuery<vk::QueryResultStatusKHR>>,
     pub(crate) in_flight_resources: InFlightDecodeResources,
 }
 
-impl DecodeSubmission<'_, '_> {
+impl<C: DecodeCodec> DecodeSubmission<'_, '_, C> {
+    pub(crate) fn finish_without_output(self) -> (DownloadFrameSubmission<()>, SemaphoreWaitValue) {
+        (
+            DownloadFrameSubmission {
+                frame: (),
+                decode_metadata: self.decode_result.metadata,
+                result_query: self.result_query,
+                _in_flight_resources: self.in_flight_resources,
+            },
+            self.decode_wait_value,
+        )
+    }
+
     pub(crate) fn download_to_buffer(
         self,
     ) -> Result<(DownloadFrameSubmission<Buffer>, SemaphoreWaitValue), VulkanDecoderError> {

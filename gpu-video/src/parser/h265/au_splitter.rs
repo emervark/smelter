@@ -34,8 +34,8 @@ pub(crate) struct NaluH265 {
 /// Group of [`NaluH265`]s constituting one HEVC access unit (coded picture)
 /// per ITU-T H.265 §7.4.2.4.4.
 #[derive(Debug)]
-pub(crate) struct AccessUnitH265 {
-    pub nalus: Box<[NaluH265]>,
+pub struct AccessUnitH265 {
+    pub(crate) nalus: Box<[NaluH265]>,
 }
 
 impl AccessUnitH265 {
@@ -59,8 +59,8 @@ impl AccessUnitH265 {
     }
 
     /// Concatenates all slice segment NAL units (each prefixed with `0x00000001`
-    /// and with emulation-prevention bytes intact) and returns `(bitstream, slice_segment_offsets)`
-    /// ready for `VkVideoDecodeH265PictureInfoKHR::slice_segment_offsets`.
+    /// and with emulation-prevention bytes intact) and returns `(bitstream, slice_segment_offsets)`.
+    #[allow(dead_code)]
     pub(crate) fn slice_bitstream_and_offsets(&self) -> (Vec<u8>, Vec<u32>) {
         let total_len: usize = self
             .nalus
@@ -83,6 +83,7 @@ impl AccessUnitH265 {
     }
 
     /// Returns `true` if this access unit contains an `EOS_NUT` or `EOB_NUT` NAL unit.
+    #[allow(dead_code)]
     pub(crate) fn has_eos(&self) -> bool {
         self.nalus
             .iter()
@@ -109,14 +110,17 @@ impl Default for NalParserH265 {
 }
 
 impl NalParserH265 {
+    #[allow(dead_code)]
     pub(crate) fn get_vps(&self, id: u8) -> Option<&Arc<Vps>> {
         self.vps.get(usize::from(id)).and_then(Option::as_ref)
     }
 
+    #[allow(dead_code)]
     pub(crate) fn get_sps(&self, id: u8) -> Option<&Arc<Sps>> {
         self.sps.get(usize::from(id)).and_then(Option::as_ref)
     }
 
+    #[allow(dead_code)]
     pub(crate) fn get_pps(&self, id: u8) -> Option<&Arc<Pps>> {
         self.pps.get(usize::from(id)).and_then(Option::as_ref)
     }
@@ -226,7 +230,6 @@ impl AuSplitterH265 {
                 nalus: std::mem::take(&mut self.buffered_nalus).into_boxed_slice(),
             })
         } else {
-            self.buffered_nalus.clear();
             None
         }
     }

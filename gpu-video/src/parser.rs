@@ -1,7 +1,5 @@
 mod au_splitter;
-// Decoder wiring is the next step.
-#[allow(dead_code)]
-pub(crate) mod h265;
+pub mod h265;
 mod nalu_parser;
 mod nalu_splitter;
 

@@ -19,7 +19,8 @@ pub(crate) mod waiter_thread;
 pub(crate) mod wrappers;
 
 pub use vulkan_adapter::{VulkanAdapter, VulkanAdapterInfo, VulkanAdapterInitError};
-pub use vulkan_decoder::{VulkanDecoder, VulkanDecoderError};
+pub(crate) use vulkan_decoder::VulkanDecoder;
+pub use vulkan_decoder::VulkanDecoderError;
 pub use vulkan_device::{VulkanDevice, VulkanDeviceInitError};
 #[cfg(feature = "transcoder")]
 pub use vulkan_transcoder::{VulkanTranscoder, VulkanTranscoderError};

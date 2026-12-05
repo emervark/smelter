@@ -102,6 +102,16 @@ impl WgpuVideoDeviceBackend for VTDevice {
         })
     }
 
+    fn create_wgpu_textures_decoder_h265(
+        self: Arc<Self>,
+        _wgpu_device: wgpu::Device,
+        _wgpu_queue: wgpu::Queue,
+        _parameters: crate::device::DecoderParametersH265,
+        _on_frame_callback: Box<dyn FnMut(OutputFrame<VideoTexture>) + Send>,
+    ) -> Result<crate::WgpuTexturesDecoderH265, crate::VideoDecoderError> {
+        Err(crate::VideoDecoderError::DecoderUnsupported)
+    }
+
     fn create_wgpu_textures_encoder_h264(
         self: Arc<Self>,
         wgpu_device: wgpu::Device,

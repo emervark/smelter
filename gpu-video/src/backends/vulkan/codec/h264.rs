@@ -9,11 +9,13 @@ use crate::{
         h264::parameters::{VkH264PictureParameterSet, VkH264SequenceParameterSet},
     },
     backends::vulkan::vulkan_device::caps::{
-        NativeEncodeCapabilities, NativeEncodeH264Capabilities,
+        NativeDecodeCapabilities, NativeDecodeH264Capabilities, NativeEncodeCapabilities,
+        NativeEncodeH264Capabilities,
     },
     parameters::ProfileH264,
 };
 
+pub(crate) mod decode;
 pub(crate) mod encode;
 pub(crate) mod parameters;
 
@@ -49,9 +51,14 @@ impl Codec for H264Codec {
     fn decode_parameters_add_info<'a: 'b, 'b>(
         parameters: &'b Self::VkParameters<'a>,
     ) -> Self::VideoDecodeSessionParametersAddInfo<'b> {
-        vk::VideoDecodeH264SessionParametersAddInfoKHR::default()
-            .std_sp_ss(&parameters.sps)
-            .std_pp_ss(&parameters.pps)
+        let mut info = vk::VideoDecodeH264SessionParametersAddInfoKHR::default();
+        if !parameters.sps.is_empty() {
+            info = info.std_sp_ss(&parameters.sps);
+        }
+        if !parameters.pps.is_empty() {
+            info = info.std_pp_ss(&parameters.pps);
+        }
+        info
     }
 
     fn decode_parameters_create_info<'a: 'b, 'b>(
@@ -86,6 +93,7 @@ impl CodecCapabilities for H264Codec {
     type CodecSpecificEncodeCapabilities<'a> = vk::VideoEncodeH264CapabilitiesKHR<'a>;
     type CodecSpecificEncodeQualityLevelProperties<'a> =
         vk::VideoEncodeH264QualityLevelPropertiesKHR<'a>;
+    type NativeDecodeCodecCapabilities = NativeDecodeH264Capabilities;
     type NativeEncodeCodecCapabilities = NativeEncodeH264Capabilities;
 
     fn static_decode_capabilities<'a>(
@@ -116,6 +124,12 @@ impl CodecCapabilities for H264Codec {
             _marker: Default::default(),
             ..*codec_qlp
         }
+    }
+
+    fn decode_codec_capabilities(
+        capabilities: &NativeDecodeCapabilities,
+    ) -> Option<&Self::NativeDecodeCodecCapabilities> {
+        capabilities.h264.as_ref()
     }
 
     fn encode_codec_capabilities(

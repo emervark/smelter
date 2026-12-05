@@ -467,6 +467,19 @@ impl NativeDecodeH265Capabilities {
 
         Self { main }
     }
+
+    pub(crate) fn profile(
+        &self,
+        profile: ProfileH265,
+    ) -> Option<&NativeDecodeProfileCapabilities<H265Codec>> {
+        match profile {
+            ProfileH265::Main => self.main.as_ref(),
+        }
+    }
+
+    pub(crate) fn max_profile(&self) -> Option<ProfileH265> {
+        self.main.as_ref().map(|_| ProfileH265::Main)
+    }
 }
 
 #[derive(Debug, Clone)]

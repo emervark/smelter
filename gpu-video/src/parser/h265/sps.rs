@@ -791,6 +791,7 @@ impl Sps {
 
     /// `ChromaArrayType` (ITU-T H.265 §7.4.3.2.1).
     #[inline]
+    #[allow(dead_code)]
     pub(crate) fn chroma_array_type(&self) -> u8 {
         if self.separate_colour_plane_flag {
             0

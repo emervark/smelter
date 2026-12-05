@@ -53,6 +53,7 @@ impl PictureKind {
     }
 
     #[inline]
+    #[allow(dead_code)]
     pub(crate) fn is_cra(self) -> bool {
         matches!(self, Self::Cra)
     }
@@ -63,6 +64,7 @@ impl PictureKind {
     }
 
     #[inline]
+    #[allow(dead_code)]
     pub(crate) fn is_radl(self) -> bool {
         matches!(self, Self::Radl)
     }
@@ -126,6 +128,7 @@ impl PocRpsTracker {
 
     /// Resets all decoding-order state (e.g. when seeking to a new stream position).
     /// A CRA picture immediately following `reset()` will receive `NoRaslOutputFlag = 1`.
+    #[allow(dead_code)]
     pub(crate) fn reset(&mut self) {
         *self = Self::default();
     }
