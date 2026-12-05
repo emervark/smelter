@@ -95,6 +95,7 @@ pub(crate) struct ReferenceContextH265 {
     next_reference_id: usize,
     detected_corrupted_state: bool,
     corrupted_state_handling: CorruptedStateHandling,
+    active_bit_depth: Option<(u8, u8)>,
 }
 
 impl ReferenceContextH265 {
@@ -105,6 +106,7 @@ impl ReferenceContextH265 {
             next_reference_id: 0,
             detected_corrupted_state: false,
             corrupted_state_handling,
+            active_bit_depth: None,
         }
     }
 
@@ -190,6 +192,17 @@ impl ReferenceContextH265 {
         let nal_type = first_slice.nal_header.nal_unit_type;
         let sps = &first_slice.sps;
         let pps = &first_slice.pps;
+        let pic_bit_depth = (sps.bit_depth_luma(), sps.bit_depth_chroma());
+
+        // Switching bit depth at any IRAP (including a CRA without an intervening EOS NAL unit)
+        // starts a new CVS with incompatible DPB image format and cannot reference prior pictures.
+        if nal_type.is_irap()
+            && self
+                .active_bit_depth
+                .is_some_and(|prev| prev != pic_bit_depth)
+        {
+            self.poc_rps.notify_eos();
+        }
 
         // When recovering from corrupted state, treat the next IRAP (including CRA) as having
         // NoRaslOutputFlag = 1 so stale/broken references are dropped and un-decodable RASL
@@ -246,6 +259,8 @@ impl ReferenceContextH265 {
         if pic_order.skip_rasl {
             return Ok(instructions);
         }
+
+        self.active_bit_depth = Some(pic_bit_depth);
 
         // Per ITU-T H.265 §7.4.2.2, an SLNR picture at a temporal sub-layer lower than
         // `sps_max_sub_layers_minus1` may still be referenced by higher temporal sub-layers.

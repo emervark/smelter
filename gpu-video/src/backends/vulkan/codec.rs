@@ -4,6 +4,7 @@ use ash::vk;
 use rustc_hash::FxHashMap;
 
 use crate::{
+    PixelFormat,
     backends::vulkan::VulkanDecoderError,
     backends::vulkan::VulkanEncoderError,
     backends::vulkan::vulkan_decoder::SessionParams,
@@ -38,10 +39,11 @@ pub(crate) struct DecodePictureMeta {
     pub(crate) crop_offset: vk::Offset2D,
     pub(crate) color_space: ColorSpace,
     pub(crate) color_range: ColorRange,
+    pub(crate) pixel_format: PixelFormat,
 }
 
 pub(crate) trait DecodeCodec: Codec + 'static {
-    type DecodeProfileKey: Clone + Copy + PartialEq + Eq + Send;
+    type DecodeProfileKey: Clone + Copy + PartialEq + Eq + std::fmt::Debug + Send;
     type ParameterSetStore: Default + Send;
     type ParameterSet;
     type DecodeInfo;
@@ -52,9 +54,12 @@ pub(crate) trait DecodeCodec: Codec + 'static {
     type PictureInfoData;
     type PictureInfo<'a>: vk::ExtendsVideoDecodeInfoKHR;
 
-    fn max_decode_profile_capabilities(
-        caps: &Self::NativeDecodeCodecCapabilities,
-    ) -> Option<&NativeDecodeProfileCapabilities<Self>>;
+    fn has_any_decode_profile(caps: &Self::NativeDecodeCodecCapabilities) -> bool;
+
+    fn decode_profile_capabilities<'a>(
+        caps: &'a Self::NativeDecodeCodecCapabilities,
+        profile_key: &Self::DecodeProfileKey,
+    ) -> Option<&'a NativeDecodeProfileCapabilities<Self>>;
 
     fn max_level_idc(
         caps: &Self::CodecSpecificDecodeCapabilities<'_>,
@@ -64,6 +69,8 @@ pub(crate) trait DecodeCodec: Codec + 'static {
         current: &Self::DecodeProfileKey,
         new: &Self::DecodeProfileKey,
     ) -> bool;
+
+    fn can_share_session(current: &Self::DecodeProfileKey, new: &Self::DecodeProfileKey) -> bool;
 
     fn combine_profile<'a>(
         current_key: Self::DecodeProfileKey,
@@ -79,12 +86,21 @@ pub(crate) trait DecodeCodec: Codec + 'static {
         usage_info: vk::VideoDecodeUsageInfoKHR<'a>,
     ) -> Result<Option<SessionParams<'a, Self>>, VulkanDecoderError>;
 
+    fn session_params_for_picture<'a>(
+        store: &Self::ParameterSetStore,
+        decode_info: &Self::DecodeInfo,
+        usage_info: vk::VideoDecodeUsageInfoKHR<'a>,
+    ) -> Result<SessionParams<'a, Self>, VulkanDecoderError>;
+
     fn insert_parameter_set<'a>(
         store: &'a mut Self::ParameterSetStore,
         param: Self::ParameterSet,
     ) -> Result<ParameterSetUpdate<'a, Self>, VulkanDecoderError>;
 
-    fn all_vk_parameters<'a>(store: &'a Self::ParameterSetStore) -> Self::VkParameters<'a>;
+    fn all_vk_parameters<'a>(
+        store: &'a Self::ParameterSetStore,
+        profile_key: &Self::DecodeProfileKey,
+    ) -> Self::VkParameters<'a>;
 
     fn active_picture_meta(
         store: &Self::ParameterSetStore,
@@ -248,7 +264,7 @@ pub(crate) trait CodecCapabilities: std::fmt::Debug + Clone {
     type CodecSpecificDecodeCapabilities<'a>: CodecSpecificDecodeCapabilities;
     type CodecSpecificEncodeCapabilities<'a>: CodecSpecificEncodeCapabilities;
     type CodecSpecificEncodeQualityLevelProperties<'a>: CodecSpecificEncoderQualityLevelProperties;
-    type NativeDecodeCodecCapabilities;
+    type NativeDecodeCodecCapabilities: Clone;
     type NativeEncodeCodecCapabilities;
 
     fn static_decode_capabilities<'a>(

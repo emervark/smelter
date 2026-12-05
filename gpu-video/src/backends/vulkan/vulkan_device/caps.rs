@@ -436,6 +436,7 @@ impl NativeDecodeCapabilities {
 #[derive(Debug, Clone)]
 pub(crate) struct NativeDecodeH265Capabilities {
     pub(crate) main: Option<NativeDecodeProfileCapabilities<H265Codec>>,
+    pub(crate) main10: Option<NativeDecodeProfileCapabilities<H265Codec>>,
 }
 
 impl NativeDecodeH265Capabilities {
@@ -445,40 +446,58 @@ impl NativeDecodeH265Capabilities {
                 .main
                 .as_ref()
                 .and_then(|profile| profile.user_facing().ok()),
+            main10_profile: self
+                .main10
+                .as_ref()
+                .and_then(|profile| profile.user_facing().ok()),
         }
     }
 
     fn query(instance: &Instance, device: vk::PhysicalDevice) -> Self {
-        let profile = vk::VideoProfileInfoKHR::default()
-            .video_codec_operation(vk::VideoCodecOperationFlagsKHR::DECODE_H265)
-            .chroma_subsampling(vk::VideoChromaSubsamplingFlagsKHR::TYPE_420)
-            .luma_bit_depth(vk::VideoComponentBitDepthFlagsKHR::TYPE_8)
-            .chroma_bit_depth(vk::VideoComponentBitDepthFlagsKHR::TYPE_8);
-
-        let profile_caps = |profile_idc| {
+        let query_profile = |profile_idc, bit_depth, expected_format| {
             let mut h265_profile_info =
                 vk::VideoDecodeH265ProfileInfoKHR::default().std_profile_idc(profile_idc);
 
-            let profile = profile.push_next(&mut h265_profile_info);
-            NativeDecodeProfileCapabilities::query(instance, device, &profile).ok()
+            let profile = vk::VideoProfileInfoKHR::default()
+                .video_codec_operation(vk::VideoCodecOperationFlagsKHR::DECODE_H265)
+                .chroma_subsampling(vk::VideoChromaSubsamplingFlagsKHR::TYPE_420)
+                .luma_bit_depth(bit_depth)
+                .chroma_bit_depth(bit_depth)
+                .push_next(&mut h265_profile_info);
+            NativeDecodeProfileCapabilities::query(instance, device, &profile, expected_format).ok()
         };
 
-        let main = profile_caps(vk::native::StdVideoH265ProfileIdc_STD_VIDEO_H265_PROFILE_IDC_MAIN);
+        let main = query_profile(
+            vk::native::StdVideoH265ProfileIdc_STD_VIDEO_H265_PROFILE_IDC_MAIN,
+            vk::VideoComponentBitDepthFlagsKHR::TYPE_8,
+            vk::Format::G8_B8R8_2PLANE_420_UNORM,
+        );
+        let main10 = query_profile(
+            vk::native::StdVideoH265ProfileIdc_STD_VIDEO_H265_PROFILE_IDC_MAIN_10,
+            vk::VideoComponentBitDepthFlagsKHR::TYPE_10,
+            vk::Format::G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16,
+        );
 
-        Self { main }
+        Self { main, main10 }
     }
 
-    pub(crate) fn profile(
+    pub(crate) fn profile_for_idc(
         &self,
-        profile: ProfileH265,
+        profile_idc: vk::native::StdVideoH265ProfileIdc,
     ) -> Option<&NativeDecodeProfileCapabilities<H265Codec>> {
-        match profile {
-            ProfileH265::Main => self.main.as_ref(),
+        match profile_idc {
+            vk::native::StdVideoH265ProfileIdc_STD_VIDEO_H265_PROFILE_IDC_MAIN => {
+                self.main.as_ref()
+            }
+            vk::native::StdVideoH265ProfileIdc_STD_VIDEO_H265_PROFILE_IDC_MAIN_10 => {
+                self.main10.as_ref()
+            }
+            _ => None,
         }
     }
 
-    pub(crate) fn max_profile(&self) -> Option<ProfileH265> {
-        self.main.as_ref().map(|_| ProfileH265::Main)
+    pub(crate) fn has_any_profile(&self) -> bool {
+        self.main.is_some() || self.main10.is_some()
     }
 }
 
@@ -520,7 +539,13 @@ impl NativeDecodeH264Capabilities {
                 .std_profile_idc(profile_idc);
 
             let profile = profile.push_next(&mut h264_profile_info);
-            NativeDecodeProfileCapabilities::query(instance, device, &profile).ok()
+            NativeDecodeProfileCapabilities::query(
+                instance,
+                device,
+                &profile,
+                vk::Format::G8_B8R8_2PLANE_420_UNORM,
+            )
+            .ok()
         };
 
         let baseline =
@@ -574,6 +599,7 @@ impl<C: CodecCapabilities> NativeDecodeProfileCapabilities<C> {
         instance: &Instance,
         device: vk::PhysicalDevice,
         profile: &vk::VideoProfileInfoKHR,
+        expected_format: vk::Format,
     ) -> Result<Self, VulkanAdapterInitError> {
         let mut codec_decode_caps = C::CodecSpecificDecodeCapabilities::default();
         let mut decode_caps = vk::VideoDecodeCapabilitiesKHR::default();
@@ -636,21 +662,29 @@ impl<C: CodecCapabilities> NativeDecodeProfileCapabilities<C> {
                 )?)
             };
 
+        let missing_format_err = || {
+            if expected_format == vk::Format::G8_B8R8_2PLANE_420_UNORM {
+                VulkanAdapterInitError::NoNV12ProfileSupport
+            } else {
+                VulkanAdapterInitError::UnsupportedFormat(expected_format)
+            }
+        };
+
         let dpb_format_properties = match dpb_format_properties
             .into_iter()
-            .find(|f| f.format == vk::Format::G8_B8R8_2PLANE_420_UNORM)
+            .find(|f| f.format == expected_format)
         {
             Some(f) => f,
-            None => return Err(VulkanAdapterInitError::NoNV12ProfileSupport),
+            None => return Err(missing_format_err()),
         };
 
         let dst_format_properties = match dst_format_properties {
             Some(format_properties) => match format_properties
                 .into_iter()
-                .find(|f| f.format == vk::Format::G8_B8R8_2PLANE_420_UNORM)
+                .find(|f| f.format == expected_format)
             {
                 Some(f) => Some(f),
-                None => return Err(VulkanAdapterInitError::NoNV12ProfileSupport),
+                None => return Err(missing_format_err()),
             },
             None => None,
         };

@@ -112,23 +112,21 @@ impl VideoSession {
         vulkan_ctx: &VulkanDevice,
         queue: &VideoQueues,
         profile_info: &vk::VideoProfileInfoKHR,
+        picture_format: vk::Format,
+        reference_picture_format: vk::Format,
         max_coded_extent: vk::Extent2D,
         max_dpb_slots: u32,
         max_active_references: u32,
         flags: vk::VideoSessionCreateFlagsKHR,
         std_header_version: &vk::ExtensionProperties,
     ) -> Result<Self, VulkanCommonError> {
-        // TODO: this probably works, but this format needs to be detected and set
-        // based on what the GPU supports
-        let format = vk::Format::G8_B8R8_2PLANE_420_UNORM;
-
         let session_create_info = vk::VideoSessionCreateInfoKHR::default()
             .queue_family_index(queue.family_index as u32)
             .video_profile(profile_info)
-            .picture_format(format)
+            .picture_format(picture_format)
             .flags(flags)
             .max_coded_extent(max_coded_extent)
-            .reference_picture_format(format)
+            .reference_picture_format(reference_picture_format)
             .max_dpb_slots(max_dpb_slots)
             .max_active_reference_pictures(max_active_references)
             .std_header_version(std_header_version);

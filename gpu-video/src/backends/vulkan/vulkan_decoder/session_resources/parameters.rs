@@ -19,6 +19,7 @@ pub(crate) struct VideoSessionParametersManager<C: DecodeCodec> {
     device: Arc<Device>,
     session: vk::VideoSessionKHR,
     update_sequence_count: u32,
+    pending_rebuild: bool,
 }
 
 impl<C: DecodeCodec> VideoSessionParametersManager<C> {
@@ -26,8 +27,9 @@ impl<C: DecodeCodec> VideoSessionParametersManager<C> {
         vulkan_ctx: &VulkanDevice,
         session: vk::VideoSessionKHR,
         store: C::ParameterSetStore,
+        profile_key: &C::DecodeProfileKey,
     ) -> Result<Self, VulkanDecoderError> {
-        let initial = C::all_vk_parameters(&store);
+        let initial = C::all_vk_parameters(&store, profile_key);
         let parameters = Arc::new(VideoSessionParameters::new::<C>(
             vulkan_ctx.device.clone(),
             session,
@@ -42,6 +44,7 @@ impl<C: DecodeCodec> VideoSessionParametersManager<C> {
             device: vulkan_ctx.device.clone(),
             session,
             update_sequence_count: 0,
+            pending_rebuild: false,
         })
     }
 
@@ -56,14 +59,16 @@ impl<C: DecodeCodec> VideoSessionParametersManager<C> {
     pub(crate) fn change_session(
         &mut self,
         session: vk::VideoSessionKHR,
+        profile_key: &C::DecodeProfileKey,
     ) -> Result<(), VulkanDecoderError> {
-        if self.session == session {
+        if self.session == session && !self.pending_rebuild {
             return Ok(());
         }
         self.session = session;
         self.update_sequence_count = 0;
+        self.pending_rebuild = false;
 
-        let all_params = C::all_vk_parameters(&self.store);
+        let all_params = C::all_vk_parameters(&self.store, profile_key);
         self.parameters = Arc::new(VideoSessionParameters::new::<C>(
             self.device.clone(),
             session,
@@ -73,6 +78,33 @@ impl<C: DecodeCodec> VideoSessionParametersManager<C> {
         )?);
 
         Ok(())
+    }
+
+    /// Inserts a parameter set into the owned store without updating the current Vulkan
+    /// `VkVideoSessionParametersKHR` yet (used when a profile switch is pending session
+    /// recreation so incompatible parameter sets are never uploaded into the old session).
+    pub(crate) fn store_parameter_set_deferred(
+        &mut self,
+        param: C::ParameterSet,
+    ) -> Result<(), VulkanDecoderError> {
+        let update = C::insert_parameter_set(&mut self.store, param)?;
+        if !matches!(update, ParameterSetUpdate::Unchanged) {
+            self.pending_rebuild = true;
+        }
+        Ok(())
+    }
+
+    /// Rebuilds the current session's `VkVideoSessionParametersKHR` if any deferred updates are
+    /// pending.
+    pub(crate) fn flush_deferred(
+        &mut self,
+        profile_key: &C::DecodeProfileKey,
+    ) -> Result<(), VulkanDecoderError> {
+        if !self.pending_rebuild {
+            return Ok(());
+        }
+        let session = self.session;
+        self.change_session(session, profile_key)
     }
 
     pub(crate) fn put_parameter_set(
@@ -129,6 +161,10 @@ impl<C: DecodeCodec> Clone for SessionParams<'_, C> {
 
 impl<'a, C: DecodeCodec> SessionParams<'a, C> {
     pub(crate) fn combine(current_params: Self, new_params: Self) -> Self {
+        if !C::can_share_session(&current_params.profile_key, &new_params.profile_key) {
+            return new_params;
+        }
+
         let (profile_key, profile_info) = C::combine_profile(
             current_params.profile_key,
             current_params.profile_info,

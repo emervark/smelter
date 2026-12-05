@@ -12,7 +12,7 @@ use rustc_hash::FxHashMap;
 use tracing::{debug, warn};
 
 use crate::{
-    RawFrameData,
+    PixelFormat, RawFrameData,
     backends::video_toolbox::{
         CVBufferExt, OSStatusError, allocate_retained,
         error::{OSStatusExt, VTDecoderError},
@@ -101,6 +101,7 @@ impl VTDecoder {
             },
             color_space: ColorSpace::from(&sps.sps),
             color_range: ColorRange::from(&sps.sps),
+            pixel_format: PixelFormat::Nv12,
             cropped_width,
             cropped_height,
             crop_offset_x: 0,
@@ -275,6 +276,7 @@ pub(super) fn download_to_bytes(
         frame: locked.download_nv12(),
         width: width as u32,
         height: height as u32,
+        format: PixelFormat::Nv12,
     })
 }
 

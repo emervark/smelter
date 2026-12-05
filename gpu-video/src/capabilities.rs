@@ -82,12 +82,27 @@ pub struct DecodeCapabilities {
     pub h265: Option<DecodeH265Capabilities>,
 }
 
+#[cfg(feature = "wgpu")]
+impl DecodeCapabilities {
+    /// Filters decode capabilities to what can be output through the wgpu texture path
+    /// given the wgpu adapter/device feature support.
+    pub(crate) fn restrict_to_wgpu_features(&mut self, supports_16bit_norm: bool) {
+        if !supports_16bit_norm && let Some(h265) = &mut self.h265 {
+            h265.main10_profile = None;
+            if h265.main_profile.is_none() {
+                self.h265 = None;
+            }
+        }
+    }
+}
+
 /// The device capabilities for H265 decoding.
 ///
 /// See [`ProfileH265`] for information about what profiles are.
 #[derive(Debug, Clone, Copy)]
 pub struct DecodeH265Capabilities {
     pub main_profile: Option<DecodeH265ProfileCapabilities>,
+    pub main10_profile: Option<DecodeH265ProfileCapabilities>,
 }
 
 /// The device capabilities for H265 decoding in a specific profile
@@ -128,4 +143,55 @@ pub struct DecodeH264ProfileCapabilities {
     pub max_height: u32,
     /// The maximum H264 level
     pub max_level_idc: u8,
+}
+
+#[cfg(all(test, feature = "wgpu"))]
+mod tests {
+    use super::*;
+
+    fn dummy_h265_profile(max_width: u32) -> DecodeH265ProfileCapabilities {
+        DecodeH265ProfileCapabilities {
+            min_width: 64,
+            max_width,
+            min_height: 64,
+            max_height: 4320,
+            max_level_idc: 153,
+        }
+    }
+
+    #[test]
+    fn wgpu_feature_filter_controls_main10_availability() {
+        let base = DecodeCapabilities {
+            h264: None,
+            h265: Some(DecodeH265Capabilities {
+                main_profile: Some(dummy_h265_profile(8192)),
+                main10_profile: Some(dummy_h265_profile(4096)),
+            }),
+        };
+
+        // With TEXTURE_FORMAT_16BIT_NORM: both Main and Main10 remain available.
+        let mut with_feature = base;
+        with_feature.restrict_to_wgpu_features(true);
+        let h265 = with_feature.h265.unwrap();
+        assert!(h265.main_profile.is_some());
+        assert_eq!(h265.main10_profile.unwrap().max_width, 4096);
+
+        // Without TEXTURE_FORMAT_16BIT_NORM: Main stays available, Main10 is cleared.
+        let mut without_feature = base;
+        without_feature.restrict_to_wgpu_features(false);
+        let h265 = without_feature.h265.unwrap();
+        assert_eq!(h265.main_profile.unwrap().max_width, 8192);
+        assert!(h265.main10_profile.is_none());
+
+        // Main10-only H.265 without TEXTURE_FORMAT_16BIT_NORM clears `h265` to None.
+        let mut main10_only = DecodeCapabilities {
+            h264: None,
+            h265: Some(DecodeH265Capabilities {
+                main_profile: None,
+                main10_profile: Some(dummy_h265_profile(4096)),
+            }),
+        };
+        main10_only.restrict_to_wgpu_features(false);
+        assert!(main10_only.h265.is_none());
+    }
 }

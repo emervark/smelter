@@ -8,7 +8,8 @@ pub(crate) use session_resources::SessionParams;
 use session_resources::VideoSessionResources;
 
 use crate::{
-    ParserErrorH264, ParserErrorH265, RawFrameData, ReferenceManagementError, VideoBackendError,
+    ParserErrorH264, ParserErrorH265, PixelFormat, RawFrameData, ReferenceManagementError,
+    VideoBackendError,
     backends::vulkan::{
         VulkanCommonError,
         codec::{
@@ -190,7 +191,9 @@ impl<'a, C: DecodeCodec> VulkanDecoder<'a, C> {
 
     fn process_parameter_set(&mut self, param: C::ParameterSet) -> Result<(), VulkanDecoderError> {
         match self.video_session_resources.as_mut() {
-            Some(session) => session.process_parameter_set(param, self.usage_info)?,
+            Some(session) => {
+                session.process_parameter_set(&self.decoding_device, param, self.usage_info)?
+            }
             None => {
                 if C::requires_existing_session(&param) {
                     return Err(VulkanDecoderError::NoSession);
@@ -198,6 +201,10 @@ impl<'a, C: DecodeCodec> VulkanDecoder<'a, C> {
 
                 let maybe_session_params =
                     C::session_params_from_parameter_set(&param, self.usage_info)?;
+                if let Some(session_params) = &maybe_session_params {
+                    self.decoding_device
+                        .profile_capabilities(&session_params.profile_key)?;
+                }
                 C::insert_parameter_set(&mut self.pre_session_parameters, param)?;
 
                 if let Some(session_params) = maybe_session_params {
@@ -233,6 +240,11 @@ impl<'a, C: DecodeCodec> VulkanDecoder<'a, C> {
             video_session_resources.parameters_manager.store(),
             decode_information,
         )?;
+        let active_params = C::session_params_for_picture(
+            video_session_resources.parameters_manager.store(),
+            decode_information,
+            self.usage_info,
+        )?;
 
         if reset_session {
             video_session_resources.ensure_session(
@@ -240,13 +252,21 @@ impl<'a, C: DecodeCodec> VulkanDecoder<'a, C> {
                 self.tracker.command_buffer_pools.decode.begin_buffer()?,
                 &mut self.tracker,
                 picture_meta.coded_extent,
+                active_params,
             )?;
+        } else if !C::is_profile_compatible(
+            &video_session_resources.parameters.profile_key,
+            &active_params.profile_key,
+        ) {
+            return Err(VulkanDecoderError::InvalidInputData(format!(
+                "stream switched profile from {:?} to {:?} without an IRAP session reset",
+                video_session_resources.parameters.profile_key, active_params.profile_key
+            )));
         }
 
         // upload bitstream data to a buffer
         let bitstream = C::bitstream_bytes(decode_information);
-        let alignment = self
-            .decoding_device
+        let alignment = video_session_resources
             .profile_capabilities
             .video_capabilities
             .min_bitstream_buffer_size_alignment
@@ -520,6 +540,25 @@ impl<'a, C: DecodeCodec> VulkanDecoder<'a, C> {
         wgpu_device: &wgpu::Device,
         wgpu_queue: &wgpu::Queue,
         decode_output: &DecodeResult<DecodeSubmissionImageInfo>,
+    ) -> Result<(crate::VideoTexture, SemaphoreWaitValue), VulkanDecoderError> {
+        match decode_output.metadata.pixel_format {
+            PixelFormat::Nv12 => {
+                let (texture, wait_value) =
+                    self.output_nv12_to_wgpu_texture(wgpu_device, wgpu_queue, decode_output)?;
+                Ok((crate::VideoTexture::from_nv12_texture(texture), wait_value))
+            }
+            PixelFormat::P010 => {
+                self.output_p010_to_wgpu_texture(wgpu_device, wgpu_queue, decode_output)
+            }
+        }
+    }
+
+    #[cfg(feature = "wgpu")]
+    fn output_nv12_to_wgpu_texture(
+        &mut self,
+        wgpu_device: &wgpu::Device,
+        wgpu_queue: &wgpu::Queue,
+        decode_output: &DecodeResult<DecodeSubmissionImageInfo>,
     ) -> Result<(wgpu::Texture, SemaphoreWaitValue), VulkanDecoderError> {
         use wgpu::hal::vulkan::Api as VkApi;
 
@@ -718,6 +757,286 @@ impl<'a, C: DecodeCodec> VulkanDecoder<'a, C> {
         Ok((wgpu_texture, semaphore_wait_value))
     }
 
+    #[cfg(feature = "wgpu")]
+    fn output_p010_to_wgpu_texture(
+        &mut self,
+        wgpu_device: &wgpu::Device,
+        wgpu_queue: &wgpu::Queue,
+        decode_output: &DecodeResult<DecodeSubmissionImageInfo>,
+    ) -> Result<(crate::VideoTexture, SemaphoreWaitValue), VulkanDecoderError> {
+        use wgpu::hal::vulkan::Api as VkApi;
+
+        if !wgpu_device
+            .features()
+            .contains(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM)
+        {
+            return Err(VulkanDecoderError::UnsupportedProfile(
+                "wgpu device is missing TEXTURE_FORMAT_16BIT_NORM required for 10-bit P010 output"
+                    .into(),
+            ));
+        }
+
+        let Some(hal_device) = (unsafe { wgpu_device.as_hal::<VkApi>() }) else {
+            return Err(VulkanDecoderError::VulkanDecoderUnsupported);
+        };
+
+        let width = decode_output.metadata.cropped_width;
+        let height = decode_output.metadata.cropped_height;
+        if width < 2 || height < 2 || width % 2 != 0 || height % 2 != 0 {
+            return Err(VulkanDecoderError::InvalidInputData(format!(
+                "P010 cropped dimensions {width}x{height} must be non-zero even numbers"
+            )));
+        }
+
+        let crop_offset_x = i32::try_from(decode_output.metadata.crop_offset_x).map_err(|_| {
+            VulkanDecoderError::InvalidInputData("crop_offset_x overflows i32".into())
+        })?;
+        let crop_offset_y = i32::try_from(decode_output.metadata.crop_offset_y).map_err(|_| {
+            VulkanDecoderError::InvalidInputData("crop_offset_y overflows i32".into())
+        })?;
+
+        let y_extent = vk::Extent3D {
+            width,
+            height,
+            depth: 1,
+        };
+        let uv_extent = vk::Extent3D {
+            width: width / 2,
+            height: height / 2,
+            depth: 1,
+        };
+
+        let transfer_family = self.decoding_device.queues.transfer.family_index as u32;
+        let wgpu_family = self.decoding_device.queues.wgpu.family_index as u32;
+        let queue_indices = [transfer_family, wgpu_family];
+
+        let create_plane_image =
+            |format: vk::Format, extent: vk::Extent3D| -> Result<Image, VulkanDecoderError> {
+                let mut create_info = vk::ImageCreateInfo::default()
+                    .image_type(vk::ImageType::TYPE_2D)
+                    .format(format)
+                    .extent(extent)
+                    .mip_levels(1)
+                    .array_layers(1)
+                    .samples(vk::SampleCountFlags::TYPE_1)
+                    .tiling(vk::ImageTiling::OPTIMAL)
+                    .usage(
+                        vk::ImageUsageFlags::SAMPLED
+                            | vk::ImageUsageFlags::TRANSFER_DST
+                            | vk::ImageUsageFlags::TRANSFER_SRC,
+                    )
+                    .initial_layout(vk::ImageLayout::UNDEFINED);
+                create_info = if transfer_family != wgpu_family {
+                    create_info
+                        .sharing_mode(vk::SharingMode::CONCURRENT)
+                        .queue_family_indices(&queue_indices)
+                } else {
+                    create_info.sharing_mode(vk::SharingMode::EXCLUSIVE)
+                };
+
+                Ok(Image::new(
+                    self.decoding_device.allocator.clone(),
+                    &create_info,
+                    self.tracker.image_layout_tracker.clone(),
+                    false,
+                )?)
+            };
+
+        // Per Vulkan's "Compatible Formats of Planes of Multi-Planar Formats" table,
+        // G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16 plane 0 is R10X6_UNORM_PACK16 (16-bit,
+        // size-compatible with R16_UNORM) and plane 1 is R10X6G10X6_UNORM_2PACK16 (32-bit,
+        // size-compatible with R16G16_UNORM).
+        let y_image = create_plane_image(vk::Format::R16_UNORM, y_extent)?;
+        let uv_image = create_plane_image(vk::Format::R16G16_UNORM, uv_extent)?;
+
+        let mut cmd_buffer = self.tracker.command_buffer_pools.transfer.begin_buffer()?;
+
+        decode_output.frame.image.transition_layout_single_layer(
+            &mut cmd_buffer,
+            vk::PipelineStageFlags2::NONE..vk::PipelineStageFlags2::COPY,
+            vk::AccessFlags2::NONE..vk::AccessFlags2::TRANSFER_READ,
+            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+            decode_output.frame.layer,
+        )?;
+
+        y_image.transition_layout_single_layer(
+            &mut cmd_buffer,
+            vk::PipelineStageFlags2::NONE..vk::PipelineStageFlags2::COPY,
+            vk::AccessFlags2::NONE..vk::AccessFlags2::TRANSFER_WRITE,
+            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            0,
+        )?;
+
+        uv_image.transition_layout_single_layer(
+            &mut cmd_buffer,
+            vk::PipelineStageFlags2::NONE..vk::PipelineStageFlags2::COPY,
+            vk::AccessFlags2::NONE..vk::AccessFlags2::TRANSFER_WRITE,
+            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            0,
+        )?;
+
+        let y_copy = vk::ImageCopy::default()
+            .src_subresource(vk::ImageSubresourceLayers {
+                base_array_layer: decode_output.frame.layer,
+                mip_level: 0,
+                layer_count: 1,
+                aspect_mask: vk::ImageAspectFlags::PLANE_0,
+            })
+            .src_offset(vk::Offset3D {
+                x: crop_offset_x,
+                y: crop_offset_y,
+                z: 0,
+            })
+            .dst_subresource(vk::ImageSubresourceLayers {
+                base_array_layer: 0,
+                mip_level: 0,
+                layer_count: 1,
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+            })
+            .dst_offset(vk::Offset3D::default())
+            .extent(y_extent);
+
+        let uv_copy = vk::ImageCopy::default()
+            .src_subresource(vk::ImageSubresourceLayers {
+                base_array_layer: decode_output.frame.layer,
+                mip_level: 0,
+                layer_count: 1,
+                aspect_mask: vk::ImageAspectFlags::PLANE_1,
+            })
+            .src_offset(vk::Offset3D {
+                x: crop_offset_x / 2,
+                y: crop_offset_y / 2,
+                z: 0,
+            })
+            .dst_subresource(vk::ImageSubresourceLayers {
+                base_array_layer: 0,
+                mip_level: 0,
+                layer_count: 1,
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+            })
+            .dst_offset(vk::Offset3D::default())
+            .extent(uv_extent);
+
+        unsafe {
+            self.decoding_device.vulkan_device.device.cmd_copy_image(
+                cmd_buffer.buffer(),
+                decode_output.frame.image.image,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                *y_image,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                std::slice::from_ref(&y_copy),
+            );
+            self.decoding_device.vulkan_device.device.cmd_copy_image(
+                cmd_buffer.buffer(),
+                decode_output.frame.image.image,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                *uv_image,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                std::slice::from_ref(&uv_copy),
+            );
+        }
+
+        let semaphore_wait_value = self.decoding_device.queues.transfer.submit(
+            cmd_buffer.end()?,
+            &mut self.tracker.semaphore_tracker,
+            SubmitSync::WaitOnPrevious {
+                wait_stages: vk::PipelineStageFlags2::ALL_COMMANDS,
+                additional_wait: None,
+            },
+            vk::PipelineStageFlags2::ALL_COMMANDS,
+            DecoderTrackerWaitState::DownloadImageToBuffer,
+        )?;
+
+        let wait_semaphore = self
+            .wgpu_wait_semaphore
+            .get_or_insert_with(|| {
+                Arc::new(WgpuQueueWaitSemaphore::new(
+                    self.tracker.semaphore_tracker.semaphore.clone(),
+                    wgpu_queue.clone(),
+                ))
+            })
+            .clone();
+        wait_semaphore.add_wait(semaphore_wait_value, vk::PipelineStageFlags::ALL_COMMANDS);
+
+        let wrap_plane = |image: Image,
+                          extent: vk::Extent3D,
+                          format: wgpu::TextureFormat,
+                          label: &'static str,
+                          wait_semaphore: Arc<WgpuQueueWaitSemaphore>|
+         -> wgpu::Texture {
+            let size = wgpu::Extent3d {
+                width: extent.width,
+                height: extent.height,
+                depth_or_array_layers: extent.depth,
+            };
+            let image = Arc::new(image);
+            let image_clone = image.clone();
+
+            let hal_texture = unsafe {
+                hal_device.texture_from_raw(
+                    **image,
+                    &wgpu::hal::TextureDescriptor {
+                        label: Some(label),
+                        usage: wgpu::TextureUses::RESOURCE
+                            | wgpu::TextureUses::COPY_DST
+                            | wgpu::TextureUses::COPY_SRC,
+                        memory_flags: wgpu::hal::MemoryFlags::empty(),
+                        size,
+                        dimension: wgpu::TextureDimension::D2,
+                        sample_count: 1,
+                        view_formats: Vec::new(),
+                        format,
+                        mip_level_count: 1,
+                    },
+                    Some(Box::new(move || {
+                        drop(wait_semaphore);
+                        drop(image_clone);
+                    })),
+                    wgpu::hal::vulkan::TextureMemory::External,
+                )
+            };
+
+            unsafe {
+                wgpu_device.create_texture_from_hal::<VkApi>(
+                    hal_texture,
+                    &wgpu::TextureDescriptor {
+                        label: Some(label),
+                        usage: wgpu::TextureUsages::COPY_DST
+                            | wgpu::TextureUsages::TEXTURE_BINDING
+                            | wgpu::TextureUsages::COPY_SRC,
+                        size,
+                        dimension: wgpu::TextureDimension::D2,
+                        sample_count: 1,
+                        view_formats: &[],
+                        format,
+                        mip_level_count: 1,
+                    },
+                    wgpu::TextureUses::COPY_DST,
+                )
+            }
+        };
+
+        let y_texture = wrap_plane(
+            y_image,
+            y_extent,
+            wgpu::TextureFormat::R16Unorm,
+            "vulkan video output y plane texture",
+            wait_semaphore.clone(),
+        );
+        let uv_texture = wrap_plane(
+            uv_image,
+            uv_extent,
+            wgpu::TextureFormat::Rg16Unorm,
+            "vulkan video output uv plane texture",
+            wait_semaphore,
+        );
+
+        Ok((
+            crate::VideoTexture::from_planes(y_texture, uv_texture),
+            semaphore_wait_value,
+        ))
+    }
+
     fn output_to_buffer(
         &mut self,
         decode_output: &DecodeResult<DecodeSubmissionImageInfo>,
@@ -728,14 +1047,19 @@ impl<'a, C: DecodeCodec> VulkanDecoder<'a, C> {
             depth: 1,
         };
         let crop_offset = vk::Offset2D {
-            x: decode_output.metadata.crop_offset_x as i32,
-            y: decode_output.metadata.crop_offset_y as i32,
+            x: i32::try_from(decode_output.metadata.crop_offset_x).map_err(|_| {
+                VulkanDecoderError::InvalidInputData("crop_offset_x overflows i32".into())
+            })?,
+            y: i32::try_from(decode_output.metadata.crop_offset_y).map_err(|_| {
+                VulkanDecoderError::InvalidInputData("crop_offset_y overflows i32".into())
+            })?,
         };
         self.copy_image_to_buffer(
             &decode_output.frame.image,
             extent,
             crop_offset,
             decode_output.frame.layer,
+            decode_output.metadata.pixel_format,
         )
     }
 
@@ -780,7 +1104,19 @@ impl<'a, C: DecodeCodec> VulkanDecoder<'a, C> {
         dimensions: vk::Extent3D,
         crop_offset: vk::Offset2D,
         layer: u32,
+        pixel_format: PixelFormat,
     ) -> Result<(Buffer, SemaphoreWaitValue), VulkanDecoderError> {
+        if dimensions.width < 2
+            || dimensions.height < 2
+            || dimensions.width % 2 != 0
+            || dimensions.height % 2 != 0
+        {
+            return Err(VulkanDecoderError::InvalidInputData(format!(
+                "cropped dimensions {}x{} must be non-zero even numbers for 4:2:0",
+                dimensions.width, dimensions.height
+            )));
+        }
+
         let mut cmd_buffer = self.tracker.command_buffer_pools.transfer.begin_buffer()?;
 
         image.transition_layout_single_layer(
@@ -791,11 +1127,20 @@ impl<'a, C: DecodeCodec> VulkanDecoder<'a, C> {
             layer,
         )?;
 
-        let y_plane_size = dimensions.width as u64 * dimensions.height as u64;
+        let y_plane_size = pixel_format
+            .y_plane_byte_size(dimensions.width, dimensions.height)
+            .ok_or_else(|| {
+                VulkanDecoderError::InvalidInputData("frame dimensions overflow byte size".into())
+            })?;
+        let total_size = pixel_format
+            .frame_byte_size_u64(dimensions.width, dimensions.height)
+            .ok_or_else(|| {
+                VulkanDecoderError::InvalidInputData("frame dimensions overflow byte size".into())
+            })?;
 
         let dst_buffer = Buffer::new_transfer(
             self.decoding_device.allocator.clone(),
-            y_plane_size * 3 / 2,
+            total_size,
             TransferDirection::GpuToMem,
         )?;
 
@@ -1053,7 +1398,7 @@ impl<C: DecodeCodec> DecodeSubmission<'_, '_, C> {
 
         Ok((
             DownloadFrameSubmission {
-                frame: crate::VideoTexture::from_nv12_texture(texture),
+                frame: texture,
                 decode_metadata: self.decode_result.metadata,
                 result_query: self.result_query,
                 _in_flight_resources: self.in_flight_resources,
@@ -1079,17 +1424,21 @@ impl DownloadFrameSubmission<Buffer> {
         let metadata = self.decode_metadata;
         let width = metadata.cropped_width;
         let height = metadata.cropped_height;
+        let byte_size = metadata
+            .pixel_format
+            .frame_byte_size(width, height)
+            .ok_or_else(|| {
+                VulkanDecoderError::InvalidInputData("frame dimensions overflow byte size".into())
+            })?;
 
-        let data = unsafe {
-            self.frame
-                .download_data_from_buffer(width as usize * height as usize * 3 / 2)?
-        };
+        let data = unsafe { self.frame.download_data_from_buffer(byte_size)? };
 
         Ok(DecodeResult {
             frame: RawFrameData {
                 frame: data,
                 width,
                 height,
+                format: metadata.pixel_format,
             },
             metadata,
         })

@@ -65,7 +65,19 @@ impl super::WgpuBackend for VulkanBackend {
         use crate::adapter::VideoAdapterBackend;
         use vulkan_adapter::with_vulkan_adapter_from_wgpu;
 
-        with_vulkan_adapter_from_wgpu(wgpu_adapter, |adapter| adapter.build_info())
+        let supports_16bit_norm = wgpu_adapter
+            .features()
+            .contains(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM);
+
+        with_vulkan_adapter_from_wgpu(wgpu_adapter, |adapter| {
+            let mut info = adapter.build_info();
+            info.decode_capabilities
+                .restrict_to_wgpu_features(supports_16bit_norm);
+            if info.decode_capabilities.h264.is_none() && info.decode_capabilities.h265.is_none() {
+                info.supports_decoding = false;
+            }
+            info
+        })
     }
 
     fn create_and_register_device(

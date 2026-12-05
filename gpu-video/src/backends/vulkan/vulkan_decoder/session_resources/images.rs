@@ -47,6 +47,7 @@ impl<'a> DecodingImages<'a> {
         command_buffer: &mut OpenCommandBuffer,
         image_tracker: Arc<Mutex<ImageLayoutTracker>>,
         profile: &ProfileInfo,
+        video_caps: &vk::VideoCapabilitiesKHR<'_>,
         dpb_format: &vk::VideoFormatPropertiesKHR<'a>,
         dst_format: &Option<vk::VideoFormatPropertiesKHR<'a>>,
         max_coded_extent: vk::Extent2D,
@@ -68,7 +69,6 @@ impl<'a> DecodingImages<'a> {
             decoding_device.decode_queues.family_index as u32,
         ];
 
-        let video_caps = &decoding_device.profile_capabilities.video_capabilities;
         let granularity = video_caps.picture_access_granularity;
         let align_w = granularity.width.max(1);
         let align_h = granularity.height.max(1);

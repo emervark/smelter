@@ -53,14 +53,15 @@ impl WgpuTexturesDecoderH264 {
     }
 }
 
-/// An H.265 (HEVC) decoder that outputs frames stored as NV12 [`VideoTexture`](crate::VideoTexture)s
+/// An H.265 (HEVC) decoder that outputs frames stored as NV12 or P010 [`VideoTexture`](crate::VideoTexture)s
 pub struct WgpuTexturesDecoderH265 {
     pub(crate) backend: Box<dyn WgpuVideoDecoderBackend<AccessUnitH265>>,
 }
 
 impl WgpuTexturesDecoderH265 {
     /// The decoded frames are sent via the callback provided at creation. The produced
-    /// [`VideoTexture`](crate::VideoTexture)s hold NV12 data and can be used as a texture binding.
+    /// [`VideoTexture`](crate::VideoTexture)s hold NV12 (8-bit) or P010 (10-bit) data and can be
+    /// used as a texture binding.
     ///
     /// If [`DecoderParametersH265::max_in_flight_submissions`](crate::parameters::DecoderParametersH265::max_in_flight_submissions)
     /// decode submissions are already in flight, this blocks until all submissions above the limit finish.

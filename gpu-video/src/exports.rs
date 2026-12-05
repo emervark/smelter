@@ -146,7 +146,7 @@ pub use crate::parser::{
 #[cfg(feature = "transcoder")]
 pub use crate::transcoder::{TranscodedChunk, VideoTranscoder, VideoTranscoderError};
 #[cfg(feature = "wgpu")]
-pub use crate::video_texture::{VideoTexture, VideoTexturePlane};
+pub use crate::video_texture::{VideoTexture, VideoTextureFormat, VideoTexturePlane};
 
 #[derive(thiserror::Error, Debug)]
 #[error("{message}")]
@@ -211,10 +211,12 @@ impl VideoDevice {
             .create_bytes_decoder_h264(parameters, Box::new(on_frame))
     }
 
-    /// Creates an H.265 (HEVC Main 8-bit 4:2:0) decoder that sends each decoded frame via callback.
+    /// Creates an H.265 (HEVC Main 8-bit and Main10 10-bit 4:2:0) decoder that sends each decoded
+    /// frame via callback.
     ///
-    /// The `on_frame` callback receives each decoded frame as an [`OutputFrame`] struct,
-    /// where the frame is represented as a [`Vec<u8>`] in the [NV12 format](https://en.wikipedia.org/wiki/YCbCr#4:2:0).
+    /// The `on_frame` callback receives each decoded frame as an [`OutputFrame`] struct containing
+    /// [`RawFrameData`], whose [`RawFrameData::format`] indicates whether the bytes are packed
+    /// 8-bit [NV12](PixelFormat::Nv12) or packed 10-bit little-endian [P010](PixelFormat::P010).
     ///
     /// Heavy work in the callback can delay the delivery of frames and block [`BytesDecoderH265::decode`].
     /// Depending on the backend, the callback is invoked either from the thread calling the
@@ -264,10 +266,12 @@ impl VideoDevice {
         )
     }
 
-    /// Creates an H.265 (HEVC Main 8-bit 4:2:0) decoder that sends each decoded frame via callback.
+    /// Creates an H.265 (HEVC Main 8-bit and Main10 10-bit 4:2:0) decoder that sends each decoded
+    /// frame via callback.
     ///
     /// The `on_frame` callback receives each decoded frame as an [`OutputFrame`] struct,
-    /// where the frame is represented as a [`VideoTexture`] holding NV12 data.
+    /// where the frame is represented as a [`VideoTexture`] holding NV12 (8-bit) or P010 (10-bit)
+    /// data. Use [`VideoTexture::format`] or [`FrameMetadata::bit_depth`] to distinguish them.
     ///
     /// Heavy work in the callback can delay the delivery of frames and block
     /// [`WgpuTexturesDecoderH265::decode`].
@@ -400,7 +404,16 @@ impl VideoDevice {
     }
 
     pub fn decode_capabilities(&self) -> DecodeCapabilities {
-        self.inner.decode_capabilities()
+        #[cfg_attr(not(feature = "wgpu"), allow(unused_mut))]
+        let mut caps = self.inner.decode_capabilities();
+        #[cfg(feature = "wgpu")]
+        if let Some(wgpu_device) = &self.wgpu_device {
+            let supports_16bit_norm = wgpu_device
+                .features()
+                .contains(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM);
+            caps.restrict_to_wgpu_features(supports_16bit_norm);
+        }
+        caps
     }
 
     pub fn encode_capabilities(&self) -> EncodeCapabilities {
@@ -566,11 +579,72 @@ pub struct InputFrame<T> {
     pub pts: Option<u64>,
 }
 
+/// Pixel layout of a decoded raw video frame in [`RawFrameData`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum PixelFormat {
+    /// 8-bit 4:2:0 semi-planar YUV (NV12): tightly packed Y plane (`width * height` bytes)
+    /// followed by interleaved UV plane (`width * height / 2` bytes).
+    #[default]
+    Nv12,
+    /// 10-bit 4:2:0 semi-planar YUV in little-endian P010 layout (`p010le`): tightly packed Y
+    /// plane (`width * height` `u16` samples) followed by interleaved UV plane
+    /// (`width * height / 2` `u16` samples), with each 10-bit sample stored in the upper 10 bits.
+    P010,
+}
+
+impl PixelFormat {
+    /// Bit depth per color component (`8` for [`PixelFormat::Nv12`], `10` for
+    /// [`PixelFormat::P010`]).
+    pub const fn bit_depth(self) -> u8 {
+        match self {
+            Self::Nv12 => 8,
+            Self::P010 => 10,
+        }
+    }
+
+    /// Bytes per color component sample (`1` for [`PixelFormat::Nv12`], `2` for
+    /// [`PixelFormat::P010`]).
+    pub const fn bytes_per_sample(self) -> usize {
+        match self {
+            Self::Nv12 => 1,
+            Self::P010 => 2,
+        }
+    }
+
+    #[cfg_attr(video_toolbox, expect(dead_code))]
+    pub(crate) const fn y_plane_byte_size(self, width: u32, height: u32) -> Option<u64> {
+        let Some(pixels) = (width as u64).checked_mul(height as u64) else {
+            return None;
+        };
+        pixels.checked_mul(self.bytes_per_sample() as u64)
+    }
+
+    #[cfg_attr(video_toolbox, expect(dead_code))]
+    pub(crate) const fn frame_byte_size_u64(self, width: u32, height: u32) -> Option<u64> {
+        if width % 2 != 0 || height % 2 != 0 {
+            return None;
+        }
+        let Some(y_bytes) = self.y_plane_byte_size(width, height) else {
+            return None;
+        };
+        let uv_bytes = y_bytes / 2;
+        y_bytes.checked_add(uv_bytes)
+    }
+
+    #[cfg_attr(video_toolbox, expect(dead_code))]
+    pub(crate) fn frame_byte_size(self, width: u32, height: u32) -> Option<usize> {
+        self.frame_byte_size_u64(width, height)
+            .and_then(|n| usize::try_from(n).ok())
+    }
+}
+
 /// Additional information about the decoded frame.
 pub struct FrameMetadata {
     pub pts: Option<u64>,
     pub color_space: ColorSpace,
     pub color_range: ColorRange,
+    /// Bit depth per color component (`8` for NV12, `10` for P010).
+    pub bit_depth: u8,
 }
 
 /// Represents a single decoded frame.
@@ -583,6 +657,7 @@ pub struct RawFrameData {
     pub frame: Vec<u8>,
     pub width: u32,
     pub height: u32,
+    pub format: PixelFormat,
 }
 
 /// Borrowed version of [`RawFrameData`], used as encoder input.

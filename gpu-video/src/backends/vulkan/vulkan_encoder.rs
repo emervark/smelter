@@ -150,6 +150,8 @@ impl VideoSessionResources<'_> {
             &encoding_device.vulkan_device,
             &encoding_device.encode_queues,
             profile_info,
+            vk::Format::G8_B8R8_2PLANE_420_UNORM,
+            vk::Format::G8_B8R8_2PLANE_420_UNORM,
             extent,
             max_dpb_slots,
             max_references,

@@ -386,9 +386,9 @@ impl VulkanDevice {
             .ok_or(VulkanDecoderError::VulkanDecoderUnsupported)?;
         let codec_caps = C::decode_codec_capabilities(native_caps)
             .ok_or(VulkanDecoderError::VulkanDecoderUnsupported)?;
-        let profile_capabilities = C::max_decode_profile_capabilities(codec_caps)
-            .cloned()
-            .ok_or(VulkanDecoderError::VulkanDecoderUnsupported)?;
+        if !C::has_any_decode_profile(codec_caps) {
+            return Err(VulkanDecoderError::VulkanDecoderUnsupported);
+        }
 
         Ok(DecodingDevice {
             vulkan_device: self.clone(),
@@ -397,7 +397,7 @@ impl VulkanDevice {
                 .decode
                 .clone()
                 .ok_or(VulkanDecoderError::VulkanDecoderUnsupported)?,
-            profile_capabilities,
+            codec_capabilities: codec_caps.clone(),
         })
     }
 
@@ -531,7 +531,20 @@ impl std::fmt::Debug for VulkanDevice {
 pub(crate) struct DecodingDevice<C: DecodeCodec> {
     pub(crate) vulkan_device: Arc<VulkanDevice>,
     pub(crate) decode_queues: Arc<VideoQueues>,
-    pub(crate) profile_capabilities: NativeDecodeProfileCapabilities<C>,
+    pub(crate) codec_capabilities: C::NativeDecodeCodecCapabilities,
+}
+
+impl<C: DecodeCodec> DecodingDevice<C> {
+    pub(crate) fn profile_capabilities(
+        &self,
+        profile_key: &C::DecodeProfileKey,
+    ) -> Result<&NativeDecodeProfileCapabilities<C>, VulkanDecoderError> {
+        C::decode_profile_capabilities(&self.codec_capabilities, profile_key).ok_or_else(|| {
+            VulkanDecoderError::UnsupportedProfile(format!(
+                "device does not support decoding profile {profile_key:?}"
+            ))
+        })
+    }
 }
 
 impl<C: DecodeCodec> Deref for DecodingDevice<C> {

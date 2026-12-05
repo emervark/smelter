@@ -847,6 +847,10 @@ pub(crate) fn h265_profile_idc_to_vk(
         0 if (compatibility_flags & (1 << 30)) != 0 => {
             vk::native::StdVideoH265ProfileIdc_STD_VIDEO_H265_PROFILE_IDC_MAIN
         }
+        // ITU-T H.265 §A.3.3: general_profile_compatibility_flag[2] (bit 29) indicates Main 10 conformance.
+        0 if (compatibility_flags & (1 << 29)) != 0 => {
+            vk::native::StdVideoH265ProfileIdc_STD_VIDEO_H265_PROFILE_IDC_MAIN_10
+        }
         _ => vk::native::StdVideoH265ProfileIdc_STD_VIDEO_H265_PROFILE_IDC_INVALID,
     }
 }
@@ -870,10 +874,15 @@ pub(crate) fn h265_level_idc_to_vk(level_idc: u8) -> vk::native::StdVideoH265Lev
     }
 }
 
-pub(crate) fn h265_decode_profile_info<'a>(
+pub(crate) fn h265_decode_profile_idc(
     sps: &Sps,
-    decode_usage_info: vk::VideoDecodeUsageInfoKHR<'a>,
-) -> Result<(ProfileInfo<'a>, vk::native::StdVideoH265ProfileIdc), VulkanDecoderError> {
+) -> Result<
+    (
+        vk::native::StdVideoH265ProfileIdc,
+        vk::VideoComponentBitDepthFlagsKHR,
+    ),
+    VulkanDecoderError,
+> {
     if sps.chroma_format_idc != 1 || sps.separate_colour_plane_flag {
         return Err(VulkanDecoderError::UnsupportedProfile(format!(
             "H.265 chroma_format_idc={} (separate_colour_plane_flag={}) is unsupported; only 4:2:0 is supported",
@@ -881,27 +890,50 @@ pub(crate) fn h265_decode_profile_info<'a>(
         )));
     }
 
-    if sps.bit_depth_luma() != 8 || sps.bit_depth_chroma() != 8 {
-        return Err(VulkanDecoderError::UnsupportedProfile(format!(
-            "H.265 bit depth luma={}/chroma={} is unsupported; only 8-bit Main profile is supported",
-            sps.bit_depth_luma(),
-            sps.bit_depth_chroma()
-        )));
-    }
-
     let ptl = &sps.profile_tier_level;
-    // ITU-T H.265 §A.3.2: Main (1), Main Still Picture (3, strict subset of Main),
-    // or general_profile_compatibility_flag[1] == 1 (bit 30).
-    let is_main_compatible = matches!(ptl.general_profile_idc, 1 | 3)
-        || (ptl.general_profile_compatibility_flags & (1 << 30)) != 0;
-    if !is_main_compatible {
-        return Err(VulkanDecoderError::UnsupportedProfile(format!(
-            "H.265 general_profile_idc={} is unsupported; only Main profile (8-bit 4:2:0) is supported",
-            ptl.general_profile_idc
-        )));
+    match (sps.bit_depth_luma(), sps.bit_depth_chroma()) {
+        (8, 8) => {
+            // ITU-T H.265 §A.3.2: Main (1), Main Still Picture (3, strict subset of Main),
+            // or general_profile_compatibility_flag[1] == 1 (bit 30).
+            let is_main_compatible = matches!(ptl.general_profile_idc, 1 | 3)
+                || (ptl.general_profile_compatibility_flags & (1 << 30)) != 0;
+            if !is_main_compatible {
+                return Err(VulkanDecoderError::UnsupportedProfile(format!(
+                    "H.265 general_profile_idc={} is unsupported; 8-bit 4:2:0 requires a Main-compatible profile",
+                    ptl.general_profile_idc
+                )));
+            }
+            Ok((
+                vk::native::StdVideoH265ProfileIdc_STD_VIDEO_H265_PROFILE_IDC_MAIN,
+                vk::VideoComponentBitDepthFlagsKHR::TYPE_8,
+            ))
+        }
+        (10, 10) => {
+            // ITU-T H.265 §A.3.3: Main 10 (2) or general_profile_compatibility_flag[2] == 1 (bit 29).
+            let is_main10_compatible = ptl.general_profile_idc == 2
+                || (ptl.general_profile_compatibility_flags & (1 << 29)) != 0;
+            if !is_main10_compatible {
+                return Err(VulkanDecoderError::UnsupportedProfile(format!(
+                    "H.265 general_profile_idc={} is unsupported; 10-bit 4:2:0 requires a Main10-compatible profile",
+                    ptl.general_profile_idc
+                )));
+            }
+            Ok((
+                vk::native::StdVideoH265ProfileIdc_STD_VIDEO_H265_PROFILE_IDC_MAIN_10,
+                vk::VideoComponentBitDepthFlagsKHR::TYPE_10,
+            ))
+        }
+        (luma, chroma) => Err(VulkanDecoderError::UnsupportedProfile(format!(
+            "H.265 bit depth luma={luma}/chroma={chroma} is unsupported; only 8-bit Main and 10-bit Main10 profiles are supported"
+        ))),
     }
+}
 
-    let profile_idc = vk::native::StdVideoH265ProfileIdc_STD_VIDEO_H265_PROFILE_IDC_MAIN;
+pub(crate) fn h265_decode_profile_info<'a>(
+    sps: &Sps,
+    decode_usage_info: vk::VideoDecodeUsageInfoKHR<'a>,
+) -> Result<(ProfileInfo<'a>, vk::native::StdVideoH265ProfileIdc), VulkanDecoderError> {
+    let (profile_idc, bit_depth) = h265_decode_profile_idc(sps)?;
     let h265_profile_info: Box<dyn vk::ExtendsVideoProfileInfoKHR + Send + Sync> =
         Box::new(vk::VideoDecodeH265ProfileInfoKHR::default().std_profile_idc(profile_idc));
     let decode_usage_info: Box<dyn vk::ExtendsVideoProfileInfoKHR + Send + Sync> =
@@ -910,8 +942,8 @@ pub(crate) fn h265_decode_profile_info<'a>(
     let profile_info = vk::VideoProfileInfoKHR::default()
         .video_codec_operation(vk::VideoCodecOperationFlagsKHR::DECODE_H265)
         .chroma_subsampling(vk::VideoChromaSubsamplingFlagsKHR::TYPE_420)
-        .luma_bit_depth(vk::VideoComponentBitDepthFlagsKHR::TYPE_8)
-        .chroma_bit_depth(vk::VideoComponentBitDepthFlagsKHR::TYPE_8);
+        .luma_bit_depth(bit_depth)
+        .chroma_bit_depth(bit_depth);
 
     Ok((
         ProfileInfo::new(profile_info, vec![h265_profile_info, decode_usage_info]),

@@ -1,6 +1,20 @@
-/// An NV12 frame stored in wgpu textures: either one [`wgpu::TextureFormat::NV12`] texture or
-/// one texture per plane. [`VideoTexture::y_plane`] and [`VideoTexture::uv_plane`] work the same
-/// way for both.
+/// Pixel layout of a [`VideoTexture`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum VideoTextureFormat {
+    /// 8-bit 4:2:0 semi-planar YUV (Y: [`wgpu::TextureFormat::R8Unorm`],
+    /// UV: [`wgpu::TextureFormat::Rg8Unorm`], stored either as a single
+    /// [`wgpu::TextureFormat::NV12`] texture or as two separate plane textures).
+    Nv12,
+    /// 10-bit 4:2:0 semi-planar YUV in P010 layout (two separate plane textures:
+    /// Y: [`wgpu::TextureFormat::R16Unorm`], UV: [`wgpu::TextureFormat::Rg16Unorm`],
+    /// with 10-bit samples in the upper bits).
+    P010,
+}
+
+/// A semi-planar 4:2:0 video frame stored in wgpu textures: either one
+/// [`wgpu::TextureFormat::NV12`] texture or one texture per plane (NV12 `R8Unorm`/`Rg8Unorm` or
+/// P010 `R16Unorm`/`Rg16Unorm`). [`VideoTexture::y_plane`] and [`VideoTexture::uv_plane`] work the
+/// same way for all representations; use [`VideoTexture::format`] to distinguish NV12 from P010.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct VideoTexture(Planes);
 
@@ -20,12 +34,23 @@ impl VideoTexture {
         Self(Planes::Single(texture))
     }
 
-    #[cfg_attr(vulkan, expect(dead_code))]
     pub(crate) fn from_planes(y_texture: wgpu::Texture, uv_texture: wgpu::Texture) -> Self {
         Self(Planes::Separated {
             y: y_texture,
             uv: uv_texture,
         })
+    }
+
+    /// Pixel layout of the frame (8-bit [`VideoTextureFormat::Nv12`] or 10-bit
+    /// [`VideoTextureFormat::P010`]).
+    pub fn format(&self) -> VideoTextureFormat {
+        match &self.0 {
+            Planes::Single(_) => VideoTextureFormat::Nv12,
+            Planes::Separated { y, .. } => match y.format() {
+                wgpu::TextureFormat::R16Unorm => VideoTextureFormat::P010,
+                _ => VideoTextureFormat::Nv12,
+            },
+        }
     }
 
     /// The whole frame as one NV12 texture, if it is stored that way.
@@ -150,7 +175,8 @@ impl<'a> VideoTexturePlane<'a> {
         self.aspect
     }
 
-    /// [`wgpu::TextureFormat::R8Unorm`] for Y, [`wgpu::TextureFormat::Rg8Unorm`] for UV.
+    /// [`wgpu::TextureFormat::R8Unorm`] / [`wgpu::TextureFormat::Rg8Unorm`] for NV12, or
+    /// [`wgpu::TextureFormat::R16Unorm`] / [`wgpu::TextureFormat::Rg16Unorm`] for P010.
     pub fn format(&self) -> wgpu::TextureFormat {
         self.format
     }
@@ -190,5 +216,120 @@ impl<'a> VideoTexturePlane<'a> {
             origin: wgpu::Origin3d::ZERO,
             aspect: self.aspect,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn create_noop_device() -> wgpu::Device {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::NOOP,
+            backend_options: wgpu::BackendOptions {
+                noop: wgpu::NoopBackendOptions {
+                    enable: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
+        });
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::None,
+            compatible_surface: None,
+            force_fallback_adapter: false,
+            ..Default::default()
+        }))
+        .expect("noop wgpu adapter must be available in dev-dependencies");
+        let (device, _queue) =
+            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                required_features: wgpu::Features::TEXTURE_FORMAT_NV12
+                    | wgpu::Features::TEXTURE_FORMAT_16BIT_NORM,
+                ..Default::default()
+            }))
+            .expect("noop wgpu device must support NV12 and 16BIT_NORM features");
+        device
+    }
+
+    #[test]
+    fn video_texture_format_distinguishes_nv12_and_p010() {
+        let device = create_noop_device();
+        let usage = wgpu::TextureUsages::COPY_DST
+            | wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::COPY_SRC;
+
+        let make_tex = |width, height, format| {
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: None,
+                size: wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage,
+                view_formats: &[],
+            })
+        };
+
+        // Single NV12 texture -> VideoTextureFormat::Nv12.
+        let nv12_single =
+            VideoTexture::from_nv12_texture(make_tex(352, 288, wgpu::TextureFormat::NV12));
+        assert_eq!(nv12_single.format(), VideoTextureFormat::Nv12);
+        assert!(nv12_single.nv12_texture().is_some());
+        assert_eq!(nv12_single.y_plane().format(), wgpu::TextureFormat::R8Unorm);
+        assert_eq!(nv12_single.y_plane().aspect(), wgpu::TextureAspect::Plane0);
+        assert_eq!(
+            nv12_single.uv_plane().format(),
+            wgpu::TextureFormat::Rg8Unorm
+        );
+        assert_eq!(nv12_single.uv_plane().aspect(), wgpu::TextureAspect::Plane1);
+
+        // Two-plane 8-bit NV12 -> VideoTextureFormat::Nv12.
+        let nv12_planes = VideoTexture::from_planes(
+            make_tex(352, 288, wgpu::TextureFormat::R8Unorm),
+            make_tex(176, 144, wgpu::TextureFormat::Rg8Unorm),
+        );
+        assert_eq!(nv12_planes.format(), VideoTextureFormat::Nv12);
+        assert!(nv12_planes.nv12_texture().is_none());
+        assert_eq!(nv12_planes.y_plane().format(), wgpu::TextureFormat::R8Unorm);
+        assert_eq!(
+            nv12_planes.uv_plane().format(),
+            wgpu::TextureFormat::Rg8Unorm
+        );
+
+        // Two-plane 10-bit P010 -> VideoTextureFormat::P010.
+        let p010 = VideoTexture::from_planes(
+            make_tex(352, 288, wgpu::TextureFormat::R16Unorm),
+            make_tex(176, 144, wgpu::TextureFormat::Rg16Unorm),
+        );
+        assert_eq!(p010.format(), VideoTextureFormat::P010);
+        assert!(p010.nv12_texture().is_none());
+        assert_eq!(p010.width(), 352);
+        assert_eq!(p010.height(), 288);
+        assert_eq!(p010.y_plane().format(), wgpu::TextureFormat::R16Unorm);
+        assert_eq!(p010.y_plane().aspect(), wgpu::TextureAspect::All);
+        assert_eq!(
+            p010.y_plane().size(),
+            wgpu::Extent3d {
+                width: 352,
+                height: 288,
+                depth_or_array_layers: 1,
+            }
+        );
+        assert_eq!(p010.uv_plane().format(), wgpu::TextureFormat::Rg16Unorm);
+        assert_eq!(p010.uv_plane().aspect(), wgpu::TextureAspect::All);
+        assert_eq!(
+            p010.uv_plane().size(),
+            wgpu::Extent3d {
+                width: 176,
+                height: 144,
+                depth_or_array_layers: 1,
+            }
+        );
     }
 }

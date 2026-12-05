@@ -8,7 +8,7 @@ use parameters::VideoSessionParametersManager;
 use crate::backends::vulkan::{
     codec::DecodeCodec,
     vulkan_decoder::{DecoderTracker, DecoderTrackerWaitState, ImageModifiers, VulkanDecoderError},
-    vulkan_device::{DecodingDevice, queues::SubmitSync},
+    vulkan_device::{DecodingDevice, caps::NativeDecodeProfileCapabilities, queues::SubmitSync},
     wrappers::{
         DecodeInputBufferPool, OpenCommandBuffer, ProfileInfo, QueryPool, ResultQueryPool,
         VideoSession,
@@ -21,6 +21,7 @@ mod parameters;
 pub(super) struct VideoSessionResources<'a, C: DecodeCodec> {
     pub(crate) video_session: Arc<VideoSession>,
     pub(crate) parameters: SessionParams<'a, C>,
+    pub(crate) profile_capabilities: NativeDecodeProfileCapabilities<C>,
     pub(crate) parameters_manager: VideoSessionParametersManager<C>,
     pub(crate) decoding_images: DecodingImages<'a>,
     pub(crate) decode_query_pool: Option<ResultQueryPool<vk::QueryResultStatusKHR>>,
@@ -41,30 +42,35 @@ impl<'a, C: DecodeCodec> VideoSessionResources<'a, C> {
         image_modifiers: ImageModifiers,
         decode_query_pool_size: u32,
     ) -> Result<Self, VulkanDecoderError> {
-        Self::validate_session_params(decoding_device, &params)?;
+        let profile_capabilities = Self::validate_session_params(decoding_device, &params)?;
+        let reference_picture_format = profile_capabilities.dpb_format_properties.format;
+        let picture_format = profile_capabilities
+            .dst_format_properties
+            .map_or(reference_picture_format, |dst| dst.format);
 
         let video_session = Arc::new(VideoSession::new(
             &decoding_device.vulkan_device,
             &decoding_device.decode_queues,
             &params.profile_info.profile_info,
+            picture_format,
+            reference_picture_format,
             params.max_coded_extent,
             params.max_dpb_slots,
             params.max_active_references,
             vk::VideoSessionCreateFlagsKHR::empty(),
-            &decoding_device
-                .profile_capabilities
-                .video_capabilities
-                .std_header_version,
+            &profile_capabilities.video_capabilities.std_header_version,
         )?);
 
         let parameters_manager = VideoSessionParametersManager::new_with_store(
             decoding_device,
             video_session.session,
             initial_store,
+            &params.profile_key,
         )?;
 
         let decoding_images = Self::new_decoding_images(
             decoding_device,
+            &profile_capabilities,
             &params.profile_info,
             params.max_coded_extent,
             params.max_dpb_slots,
@@ -93,6 +99,7 @@ impl<'a, C: DecodeCodec> VideoSessionResources<'a, C> {
 
         Ok(VideoSessionResources {
             parameters: params,
+            profile_capabilities,
             video_session,
             parameters_manager,
             decoding_images,
@@ -107,12 +114,10 @@ impl<'a, C: DecodeCodec> VideoSessionResources<'a, C> {
     fn validate_session_params(
         decoding_device: &DecodingDevice<C>,
         params: &SessionParams<'_, C>,
-    ) -> Result<(), VulkanDecoderError> {
-        let max_level_idc = C::max_level_idc(
-            &decoding_device
-                .profile_capabilities
-                .codec_decode_capabilities,
-        )?;
+    ) -> Result<NativeDecodeProfileCapabilities<C>, VulkanDecoderError> {
+        let profile_caps = decoding_device.profile_capabilities(&params.profile_key)?;
+
+        let max_level_idc = C::max_level_idc(&profile_caps.codec_decode_capabilities)?;
         if params.level_idc > max_level_idc {
             return Err(VulkanDecoderError::InvalidInputData(format!(
                 "stream has level_idc = {}, while the GPU can decode at most {}",
@@ -120,7 +125,7 @@ impl<'a, C: DecodeCodec> VideoSessionResources<'a, C> {
             )));
         }
 
-        let video_caps = &decoding_device.profile_capabilities.video_capabilities;
+        let video_caps = &profile_caps.video_capabilities;
         if params.max_dpb_slots > video_caps.max_dpb_slots {
             return Err(VulkanDecoderError::InvalidInputData(format!(
                 "stream requires {} DPB slots, while the GPU supports at most {}",
@@ -134,16 +139,23 @@ impl<'a, C: DecodeCodec> VideoSessionResources<'a, C> {
             )));
         }
 
-        Ok(())
+        Ok(profile_caps.clone())
     }
 
     pub(crate) fn process_parameter_set(
         &mut self,
+        decoding_device: &DecodingDevice<C>,
         param: C::ParameterSet,
         usage_info: vk::VideoDecodeUsageInfoKHR<'a>,
     ) -> Result<(), VulkanDecoderError> {
-        if let Some(new_session_params) = C::session_params_from_parameter_set(&param, usage_info)?
-        {
+        let maybe_new_params = C::session_params_from_parameter_set(&param, usage_info)?;
+        if let Some(new_session_params) = &maybe_new_params {
+            // Ensure the requested profile is supported by this device/output path before
+            // mutating session parameter state.
+            decoding_device.profile_capabilities(&new_session_params.profile_key)?;
+        }
+
+        if let Some(new_session_params) = maybe_new_params {
             let current_session_params = self
                 .parameters_scheduled_for_reset
                 .take()
@@ -155,7 +167,19 @@ impl<'a, C: DecodeCodec> VideoSessionResources<'a, C> {
             ));
         }
 
-        self.parameters_manager.put_parameter_set(param)?;
+        let defer_vk_update =
+            self.parameters_scheduled_for_reset
+                .as_ref()
+                .is_some_and(|scheduled| {
+                    !C::is_profile_compatible(&self.parameters.profile_key, &scheduled.profile_key)
+                });
+
+        if defer_vk_update {
+            self.parameters_manager
+                .store_parameter_set_deferred(param)?;
+        } else {
+            self.parameters_manager.put_parameter_set(param)?;
+        }
 
         Ok(())
     }
@@ -166,14 +190,27 @@ impl<'a, C: DecodeCodec> VideoSessionResources<'a, C> {
         decode_buffer: OpenCommandBuffer,
         tracker: &mut DecoderTracker,
         picture_coded_extent: vk::Extent2D,
+        active_params: SessionParams<'a, C>,
     ) -> Result<(), VulkanDecoderError> {
-        if let Some(new_params) = self.parameters_scheduled_for_reset.take() {
-            if self.parameters.is_valid(&new_params) {
-                // no need to change the session
-                self.parameters.max_num_reorder_frames = new_params.max_num_reorder_frames;
-            } else {
-                self.recreate_session(new_params, decoding_device, decode_buffer, tracker)?;
+        let target_params = match self.parameters_scheduled_for_reset.take() {
+            Some(scheduled)
+                if C::can_share_session(&scheduled.profile_key, &active_params.profile_key) =>
+            {
+                SessionParams::combine(scheduled, active_params)
             }
+            _ if C::can_share_session(&self.parameters.profile_key, &active_params.profile_key) => {
+                SessionParams::combine(self.parameters.clone(), active_params)
+            }
+            _ => active_params,
+        };
+
+        if self.parameters.is_valid(&target_params) {
+            // No need to recreate the session; sync any deferred parameter sets if needed.
+            self.parameters.max_num_reorder_frames = target_params.max_num_reorder_frames;
+            self.parameters_manager
+                .flush_deferred(&self.parameters.profile_key)?;
+        } else {
+            self.recreate_session(target_params, decoding_device, decode_buffer, tracker)?;
         }
 
         // The active SPS can have coded_extent smaller than max_coded_extent
@@ -190,7 +227,7 @@ impl<'a, C: DecodeCodec> VideoSessionResources<'a, C> {
         decode_buffer: OpenCommandBuffer,
         tracker: &mut DecoderTracker,
     ) -> Result<(), VulkanDecoderError> {
-        Self::validate_session_params(decoding_device, &params)?;
+        let profile_capabilities = Self::validate_session_params(decoding_device, &params)?;
 
         if self.parameters.profile_key != params.profile_key {
             self.decode_query_pool = match self.decode_query_pool.as_ref() {
@@ -207,25 +244,30 @@ impl<'a, C: DecodeCodec> VideoSessionResources<'a, C> {
             );
         }
 
+        let reference_picture_format = profile_capabilities.dpb_format_properties.format;
+        let picture_format = profile_capabilities
+            .dst_format_properties
+            .map_or(reference_picture_format, |dst| dst.format);
+
         self.video_session = Arc::new(VideoSession::new(
             &decoding_device.vulkan_device,
             &decoding_device.decode_queues,
             &params.profile_info.profile_info,
+            picture_format,
+            reference_picture_format,
             params.max_coded_extent,
             params.max_dpb_slots,
             params.max_active_references,
             vk::VideoSessionCreateFlagsKHR::empty(),
-            &decoding_device
-                .profile_capabilities
-                .video_capabilities
-                .std_header_version,
+            &profile_capabilities.video_capabilities.std_header_version,
         )?);
 
         self.parameters_manager
-            .change_session(self.video_session.session)?;
+            .change_session(self.video_session.session, &params.profile_key)?;
 
         self.decoding_images = Self::new_decoding_images(
             decoding_device,
+            &profile_capabilities,
             &params.profile_info,
             self.video_session.max_coded_extent,
             self.video_session.max_dpb_slots,
@@ -234,6 +276,7 @@ impl<'a, C: DecodeCodec> VideoSessionResources<'a, C> {
             self.image_modifiers,
         )?;
 
+        self.profile_capabilities = profile_capabilities;
         self.parameters = params;
         self.initialized = false;
 
@@ -244,8 +287,10 @@ impl<'a, C: DecodeCodec> VideoSessionResources<'a, C> {
     ///
     /// If you're replacing existing decoding images, make sure the old references won't be used,
     /// e.g. do it right before decoding an IDR / IRAP with `NoRaslOutputFlag == 1`.
+    #[allow(clippy::too_many_arguments)]
     fn new_decoding_images(
         decoding_device: &DecodingDevice<C>,
+        profile_capabilities: &NativeDecodeProfileCapabilities<C>,
         profile: &ProfileInfo,
         max_coded_extent: vk::Extent2D,
         max_dpb_slots: u32,
@@ -253,30 +298,24 @@ impl<'a, C: DecodeCodec> VideoSessionResources<'a, C> {
         tracker: &mut DecoderTracker,
         image_modifiers: ImageModifiers,
     ) -> Result<DecodingImages<'a>, VulkanDecoderError> {
-        let mut dpb_format = decoding_device.profile_capabilities.dpb_format_properties;
+        let mut dpb_format = profile_capabilities.dpb_format_properties;
         // image modifiers are only applied to the output picture, which is the dst_image if it
         // exists, dpb otherwise
-        if decoding_device
-            .profile_capabilities
-            .dst_format_properties
-            .is_none()
-        {
+        if profile_capabilities.dst_format_properties.is_none() {
             dpb_format.image_create_flags |= image_modifiers.create_flags;
             dpb_format.image_usage_flags |= image_modifiers.usage_flags;
         }
-        let dst_format = decoding_device
-            .profile_capabilities
-            .dst_format_properties
-            .map(|p| {
-                p.image_create_flags(p.image_create_flags | image_modifiers.create_flags)
-                    .image_usage_flags(p.image_usage_flags | image_modifiers.usage_flags)
-            });
+        let dst_format = profile_capabilities.dst_format_properties.map(|p| {
+            p.image_create_flags(p.image_create_flags | image_modifiers.create_flags)
+                .image_usage_flags(p.image_usage_flags | image_modifiers.usage_flags)
+        });
 
         let decoding_images = DecodingImages::new(
             decoding_device,
             &mut decode_buffer,
             tracker.image_layout_tracker.clone(),
             profile,
+            &profile_capabilities.video_capabilities,
             &dpb_format,
             &dst_format,
             max_coded_extent,

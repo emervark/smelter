@@ -562,4 +562,7 @@ pub enum VulkanAdapterInitError {
 
     #[error("Profile does not support NV12 texture format")]
     NoNV12ProfileSupport,
+
+    #[error("Profile does not support required texture format {0:?}")]
+    UnsupportedFormat(vk::Format),
 }

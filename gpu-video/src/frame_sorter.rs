@@ -1,7 +1,7 @@
 use std::collections::BinaryHeap;
 
 use crate::{
-    FrameMetadata, OutputFrame,
+    FrameMetadata, OutputFrame, PixelFormat,
     device::{ColorRange, ColorSpace},
 };
 
@@ -27,6 +27,7 @@ pub(crate) struct DecodeResultMetadata {
     pub(crate) flush_behavior: FrameFlushBehavior,
     pub(crate) color_space: ColorSpace,
     pub(crate) color_range: ColorRange,
+    pub(crate) pixel_format: PixelFormat,
     #[cfg_attr(video_toolbox, expect(dead_code))]
     pub(crate) cropped_width: u32,
     #[cfg_attr(video_toolbox, expect(dead_code))]
@@ -77,6 +78,7 @@ impl<T> From<DecodeResult<T>> for OutputFrame<T> {
                 pts: result.metadata.pts,
                 color_space: result.metadata.color_space,
                 color_range: result.metadata.color_range,
+                bit_depth: result.metadata.pixel_format.bit_depth(),
             },
         }
     }

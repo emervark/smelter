@@ -11,6 +11,7 @@ use crate::{
         vulkan::{
             AsyncVulkanEncoder, VulkanAdapter, VulkanBackend, VulkanDevice, VulkanDeviceInitError,
             VulkanEncoderError,
+            codec::h265::H265Codec,
             vulkan_decoder::{
                 VulkanDecoderError, decoders_h264::VulkanWgpuTexturesDecoderH264,
                 decoders_h265::VulkanWgpuTexturesDecoderH265,
@@ -118,9 +119,18 @@ impl VulkanDevice {
             true => wgpu::Features::PARTIALLY_BOUND_BINDING_ARRAY,
             false => wgpu::Features::empty(),
         };
+        let main10_features = if wgpu_adapter
+            .features()
+            .contains(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM)
+        {
+            wgpu::Features::TEXTURE_FORMAT_16BIT_NORM
+        } else {
+            wgpu::Features::empty()
+        };
         let wgpu_features = wgpu_features
             | wgpu::Features::TEXTURE_FORMAT_NV12
             | wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES
+            | main10_features
             | transcoder_features;
 
         let mut wgpu_extensions = hal_adapter.required_device_extensions(wgpu_features);
@@ -216,8 +226,19 @@ impl VulkanDevice {
         parameters: DecoderParametersH265,
         on_frame_callback: Box<dyn FnMut(OutputFrame<VideoTexture>) + Send>,
     ) -> Result<WgpuTexturesDecoderH265, VulkanDecoderError> {
+        let mut decoding_device = self.decoding_device::<H265Codec>()?;
+        if !wgpu_device
+            .features()
+            .contains(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM)
+        {
+            decoding_device.codec_capabilities.main10 = None;
+            if !decoding_device.codec_capabilities.has_any_profile() {
+                return Err(VulkanDecoderError::VulkanDecoderUnsupported);
+            }
+        }
+
         let backend = VulkanWgpuTexturesDecoderH265::new(
-            Arc::new(self.decoding_device()?),
+            Arc::new(decoding_device),
             parameters,
             wgpu_device,
             wgpu_queue,

@@ -8,6 +8,7 @@ use h264_reader::nal::{
 use rustc_hash::FxHashMap;
 
 use crate::{
+    PixelFormat,
     backends::vulkan::{
         VulkanDecoderError,
         codec::{
@@ -77,6 +78,25 @@ fn calculate_max_num_reorder_frames(sps: &SeqParameterSet) -> Result<u64, Vulkan
     Ok(max_num_reorder_frames)
 }
 
+fn session_params_from_sps<'a>(
+    sps: &SeqParameterSet,
+    usage_info: vk::VideoDecodeUsageInfoKHR<'a>,
+) -> Result<SessionParams<'a, H264Codec>, VulkanDecoderError> {
+    let decode_profile = H264DecodeProfileInfo::from_sps_decode(sps, usage_info)?;
+    Ok(SessionParams {
+        max_coded_extent: sps.coded_size(),
+        max_dpb_slots: sps.max_num_ref_frames + 1,
+        max_active_references: sps.max_num_ref_frames,
+        max_num_reorder_frames: calculate_max_num_reorder_frames(sps)?,
+        profile_info: Arc::new(decode_profile.profile_info),
+        profile_key: H264DecodeProfileKey {
+            profile_idc: decode_profile.profile_idc,
+            picture_layout: decode_profile.picture_layout,
+        },
+        level_idc: sps.level_idc,
+    })
+}
+
 impl DecodeCodec for H264Codec {
     type DecodeProfileKey = H264DecodeProfileKey;
     type ParameterSetStore = H264ParameterSetStore;
@@ -89,11 +109,28 @@ impl DecodeCodec for H264Codec {
     type PictureInfoData = H264PictureInfoData;
     type PictureInfo<'a> = vk::VideoDecodeH264PictureInfoKHR<'a>;
 
-    fn max_decode_profile_capabilities(
-        caps: &Self::NativeDecodeCodecCapabilities,
-    ) -> Option<&NativeDecodeProfileCapabilities<Self>> {
-        let max_profile = caps.max_profile()?;
-        caps.profile(max_profile)
+    fn has_any_decode_profile(caps: &Self::NativeDecodeCodecCapabilities) -> bool {
+        caps.max_profile().is_some()
+    }
+
+    fn decode_profile_capabilities<'a>(
+        caps: &'a Self::NativeDecodeCodecCapabilities,
+        profile_key: &Self::DecodeProfileKey,
+    ) -> Option<&'a NativeDecodeProfileCapabilities<Self>> {
+        match profile_key.profile_idc {
+            vk::native::StdVideoH264ProfileIdc_STD_VIDEO_H264_PROFILE_IDC_BASELINE => caps
+                .baseline
+                .as_ref()
+                .or_else(|| caps.profile(caps.max_profile()?)),
+            vk::native::StdVideoH264ProfileIdc_STD_VIDEO_H264_PROFILE_IDC_MAIN => caps
+                .main
+                .as_ref()
+                .or_else(|| caps.profile(caps.max_profile()?)),
+            vk::native::StdVideoH264ProfileIdc_STD_VIDEO_H264_PROFILE_IDC_HIGH => {
+                caps.high.as_ref()
+            }
+            _ => None,
+        }
     }
 
     fn max_level_idc(
@@ -107,6 +144,10 @@ impl DecodeCodec for H264Codec {
         new: &Self::DecodeProfileKey,
     ) -> bool {
         current.profile_idc >= new.profile_idc && current.picture_layout == new.picture_layout
+    }
+
+    fn can_share_session(current: &Self::DecodeProfileKey, new: &Self::DecodeProfileKey) -> bool {
+        current.picture_layout == new.picture_layout
     }
 
     fn combine_profile<'a>(
@@ -134,19 +175,24 @@ impl DecodeCodec for H264Codec {
             return Ok(None);
         };
 
-        let decode_profile = H264DecodeProfileInfo::from_sps_decode(sps, usage_info)?;
-        Ok(Some(SessionParams {
-            max_coded_extent: sps.coded_size(),
-            max_dpb_slots: sps.max_num_ref_frames + 1,
-            max_active_references: sps.max_num_ref_frames,
-            max_num_reorder_frames: calculate_max_num_reorder_frames(sps)?,
-            profile_info: Arc::new(decode_profile.profile_info),
-            profile_key: H264DecodeProfileKey {
-                profile_idc: decode_profile.profile_idc,
-                picture_layout: decode_profile.picture_layout,
-            },
-            level_idc: sps.level_idc,
-        }))
+        session_params_from_sps(sps, usage_info).map(Some)
+    }
+
+    fn session_params_for_picture<'a>(
+        store: &Self::ParameterSetStore,
+        decode_info: &Self::DecodeInfo,
+        usage_info: vk::VideoDecodeUsageInfoKHR<'a>,
+    ) -> Result<SessionParams<'a, Self>, VulkanDecoderError> {
+        let (sps, _) =
+            store
+                .sps
+                .get(&decode_info.sps_id)
+                .ok_or(VulkanDecoderError::InvalidInputData(format!(
+                    "Unknown SPS id {}",
+                    decode_info.sps_id
+                )))?;
+
+        session_params_from_sps(sps, usage_info)
     }
 
     fn insert_parameter_set<'a>(
@@ -201,7 +247,10 @@ impl DecodeCodec for H264Codec {
         }
     }
 
-    fn all_vk_parameters<'a>(store: &'a Self::ParameterSetStore) -> Self::VkParameters<'a> {
+    fn all_vk_parameters<'a>(
+        store: &'a Self::ParameterSetStore,
+        _profile_key: &Self::DecodeProfileKey,
+    ) -> Self::VkParameters<'a> {
         H264VkParameters {
             sps: store.sps.values().map(|(_, vk_sps)| vk_sps.sps).collect(),
             pps: store.pps.values().map(|vk_pps| vk_pps.pps).collect(),
@@ -227,6 +276,7 @@ impl DecodeCodec for H264Codec {
             crop_offset: vk::Offset2D { x: 0, y: 0 },
             color_space: ColorSpace::from(sps),
             color_range: ColorRange::from(sps),
+            pixel_format: PixelFormat::Nv12,
         })
     }
 
@@ -320,6 +370,7 @@ impl DecodeCodec for H264Codec {
             pts: decode_info.pts,
             color_space: picture_meta.color_space,
             color_range: picture_meta.color_range,
+            pixel_format: picture_meta.pixel_format,
             cropped_width: picture_meta.cropped_extent.width,
             cropped_height: picture_meta.cropped_extent.height,
             crop_offset_x: picture_meta.crop_offset.x as u32,

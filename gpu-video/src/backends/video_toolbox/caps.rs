@@ -75,6 +75,7 @@ fn decode_h265_capabilities() -> DecodeH265Capabilities {
             max_height: ASSUMED_MAX_DIMENSION,
             max_level_idc: ASSUMED_H265_MAX_LEVEL_IDC,
         }),
+        main10_profile: None,
     }
 }
 
