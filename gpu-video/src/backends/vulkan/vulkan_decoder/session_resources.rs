@@ -19,10 +19,12 @@ mod images;
 mod parameters;
 
 pub(super) struct VideoSessionResources<'a, C: DecodeCodec> {
-    pub(crate) video_session: Arc<VideoSession>,
     pub(crate) parameters: SessionParams<'a, C>,
     pub(crate) profile_capabilities: NativeDecodeProfileCapabilities<C>,
+    // `parameters_manager` must be dropped before `video_session` because
+    // `VkVideoSessionParametersKHR` is a child of `VkVideoSessionKHR`.
     pub(crate) parameters_manager: VideoSessionParametersManager<C>,
+    pub(crate) video_session: Arc<VideoSession>,
     pub(crate) decoding_images: DecodingImages<'a>,
     pub(crate) decode_query_pool: Option<ResultQueryPool<vk::QueryResultStatusKHR>>,
     pub(crate) decode_buffer_pool: DecodeInputBufferPool<'a>,
@@ -62,21 +64,9 @@ impl<'a, C: DecodeCodec> VideoSessionResources<'a, C> {
         )?);
 
         let parameters_manager = VideoSessionParametersManager::new_with_store(
-            decoding_device,
-            video_session.session,
+            video_session.clone(),
             initial_store,
             &params.profile_key,
-        )?;
-
-        let decoding_images = Self::new_decoding_images(
-            decoding_device,
-            &profile_capabilities,
-            &params.profile_info,
-            params.max_coded_extent,
-            params.max_dpb_slots,
-            decode_buffer,
-            tracker,
-            image_modifiers,
         )?;
 
         let decode_query_pool = if decoding_device
@@ -97,11 +87,22 @@ impl<'a, C: DecodeCodec> VideoSessionResources<'a, C> {
             params.profile_info.clone(),
         );
 
+        let decoding_images = Self::new_decoding_images(
+            decoding_device,
+            &profile_capabilities,
+            &params.profile_info,
+            params.max_coded_extent,
+            params.max_dpb_slots,
+            decode_buffer,
+            tracker,
+            image_modifiers,
+        )?;
+
         Ok(VideoSessionResources {
             parameters: params,
             profile_capabilities,
-            video_session,
             parameters_manager,
+            video_session,
             decoding_images,
             decode_query_pool,
             decode_buffer_pool,
@@ -116,7 +117,14 @@ impl<'a, C: DecodeCodec> VideoSessionResources<'a, C> {
         params: &SessionParams<'_, C>,
     ) -> Result<NativeDecodeProfileCapabilities<C>, VulkanDecoderError> {
         let profile_caps = decoding_device.profile_capabilities(&params.profile_key)?;
+        Self::validate_against_capabilities(profile_caps, params)?;
+        Ok(profile_caps.clone())
+    }
 
+    fn validate_against_capabilities(
+        profile_caps: &NativeDecodeProfileCapabilities<C>,
+        params: &SessionParams<'_, C>,
+    ) -> Result<(), VulkanDecoderError> {
         let max_level_idc = C::max_level_idc(&profile_caps.codec_decode_capabilities)?;
         if params.level_idc > max_level_idc {
             return Err(VulkanDecoderError::InvalidInputData(format!(
@@ -126,6 +134,25 @@ impl<'a, C: DecodeCodec> VideoSessionResources<'a, C> {
         }
 
         let video_caps = &profile_caps.video_capabilities;
+        let min_extent = video_caps.min_coded_extent;
+        let max_extent = video_caps.max_coded_extent;
+        if params.max_coded_extent.width == 0
+            || params.max_coded_extent.height == 0
+            || params.max_coded_extent.width < min_extent.width
+            || params.max_coded_extent.height < min_extent.height
+            || params.max_coded_extent.width > max_extent.width
+            || params.max_coded_extent.height > max_extent.height
+        {
+            return Err(VulkanDecoderError::InvalidInputData(format!(
+                "stream coded extent {}x{} is outside GPU supported range {}x{}..={}x{}",
+                params.max_coded_extent.width,
+                params.max_coded_extent.height,
+                min_extent.width,
+                min_extent.height,
+                max_extent.width,
+                max_extent.height,
+            )));
+        }
         if params.max_dpb_slots > video_caps.max_dpb_slots {
             return Err(VulkanDecoderError::InvalidInputData(format!(
                 "stream requires {} DPB slots, while the GPU supports at most {}",
@@ -139,7 +166,7 @@ impl<'a, C: DecodeCodec> VideoSessionResources<'a, C> {
             )));
         }
 
-        Ok(profile_caps.clone())
+        Ok(())
     }
 
     pub(crate) fn process_parameter_set(
@@ -229,8 +256,8 @@ impl<'a, C: DecodeCodec> VideoSessionResources<'a, C> {
     ) -> Result<(), VulkanDecoderError> {
         let profile_capabilities = Self::validate_session_params(decoding_device, &params)?;
 
-        if self.parameters.profile_key != params.profile_key {
-            self.decode_query_pool = match self.decode_query_pool.as_ref() {
+        let new_profile_pools = if self.parameters.profile_key != params.profile_key {
+            let query_pool = match self.decode_query_pool.as_ref() {
                 Some(pool) => Some(Self::new_query_pool(
                     decoding_device,
                     params.profile_info.profile_info,
@@ -238,18 +265,21 @@ impl<'a, C: DecodeCodec> VideoSessionResources<'a, C> {
                 )?),
                 None => None,
             };
-            self.decode_buffer_pool = DecodeInputBufferPool::new(
+            let buffer_pool = DecodeInputBufferPool::new(
                 decoding_device.allocator.clone(),
                 params.profile_info.clone(),
             );
-        }
+            Some((query_pool, buffer_pool))
+        } else {
+            None
+        };
 
         let reference_picture_format = profile_capabilities.dpb_format_properties.format;
         let picture_format = profile_capabilities
             .dst_format_properties
             .map_or(reference_picture_format, |dst| dst.format);
 
-        self.video_session = Arc::new(VideoSession::new(
+        let new_video_session = Arc::new(VideoSession::new(
             &decoding_device.vulkan_device,
             &decoding_device.decode_queues,
             &params.profile_info.profile_info,
@@ -262,20 +292,33 @@ impl<'a, C: DecodeCodec> VideoSessionResources<'a, C> {
             &profile_capabilities.video_capabilities.std_header_version,
         )?);
 
-        self.parameters_manager
-            .change_session(self.video_session.session, &params.profile_key)?;
+        let new_parameters = self
+            .parameters_manager
+            .prepare_session_parameters(new_video_session.clone(), &params.profile_key)?;
 
-        self.decoding_images = Self::new_decoding_images(
+        // Submit image layout transitions as the last fallible operation so no error after
+        // submission can drop in-flight images.
+        let new_decoding_images = Self::new_decoding_images(
             decoding_device,
             &profile_capabilities,
             &params.profile_info,
-            self.video_session.max_coded_extent,
-            self.video_session.max_dpb_slots,
+            new_video_session.max_coded_extent,
+            new_video_session.max_dpb_slots,
             decode_buffer,
             tracker,
             self.image_modifiers,
         )?;
 
+        // Commit session parameters before replacing `self.video_session` so the old
+        // `VkVideoSessionParametersKHR` is dropped before its parent `VkVideoSessionKHR`.
+        self.parameters_manager
+            .commit_session(new_video_session.clone(), new_parameters);
+        self.video_session = new_video_session;
+        self.decoding_images = new_decoding_images;
+        if let Some((query_pool, buffer_pool)) = new_profile_pools {
+            self.decode_query_pool = query_pool;
+            self.decode_buffer_pool = buffer_pool;
+        }
         self.profile_capabilities = profile_capabilities;
         self.parameters = params;
         self.initialized = false;
@@ -355,5 +398,121 @@ impl<'a, C: DecodeCodec> VideoSessionResources<'a, C> {
 
     pub(crate) fn free_reference_picture(&mut self, i: usize) {
         self.decoding_images.free_reference_picture(i);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backends::vulkan::codec::h265::{H265Codec, decode::H265DecodeProfileKey};
+
+    #[test]
+    fn align_image_extent_keeps_granularity_alignment() {
+        let aligned = images::align_image_extent(
+            vk::Extent2D {
+                width: 1920,
+                height: 1080,
+            },
+            vk::Extent2D {
+                width: 64,
+                height: 64,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            aligned,
+            vk::Extent2D {
+                width: 1920,
+                height: 1088,
+            }
+        );
+        assert_eq!(aligned.width % 64, 0);
+        assert_eq!(aligned.height % 64, 0);
+
+        // Zero granularity falls back to 1 instead of panicking.
+        let unaligned = images::align_image_extent(
+            vk::Extent2D {
+                width: 352,
+                height: 288,
+            },
+            vk::Extent2D {
+                width: 0,
+                height: 0,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            unaligned,
+            vk::Extent2D {
+                width: 352,
+                height: 288,
+            }
+        );
+    }
+
+    #[test]
+    fn validate_session_params_checks_coded_extent_bounds() {
+        let caps = NativeDecodeProfileCapabilities::<H265Codec> {
+            video_capabilities: vk::VideoCapabilitiesKHR::default()
+                .min_coded_extent(vk::Extent2D {
+                    width: 64,
+                    height: 64,
+                })
+                .max_coded_extent(vk::Extent2D {
+                    width: 1920,
+                    height: 1080,
+                })
+                .max_dpb_slots(16)
+                .max_active_reference_pictures(15),
+            decode_capabilities: vk::VideoDecodeCapabilitiesKHR::default(),
+            codec_decode_capabilities: vk::VideoDecodeH265CapabilitiesKHR::default()
+                .max_level_idc(vk::native::StdVideoH265LevelIdc_STD_VIDEO_H265_LEVEL_IDC_5_1),
+            dpb_format_properties: vk::VideoFormatPropertiesKHR::default(),
+            dst_format_properties: None,
+        };
+
+        let make_params = |width: u32, height: u32| SessionParams::<H265Codec> {
+            max_coded_extent: vk::Extent2D { width, height },
+            max_dpb_slots: 5,
+            max_active_references: 4,
+            max_num_reorder_frames: 2,
+            profile_info: Arc::new(ProfileInfo::new(
+                vk::VideoProfileInfoKHR::default(),
+                Vec::new(),
+            )),
+            profile_key: H265DecodeProfileKey {
+                profile_idc: vk::native::StdVideoH265ProfileIdc_STD_VIDEO_H265_PROFILE_IDC_MAIN,
+            },
+            level_idc: 120,
+        };
+
+        assert!(
+            VideoSessionResources::<H265Codec>::validate_against_capabilities(
+                &caps,
+                &make_params(1920, 1080),
+            )
+            .is_ok()
+        );
+        assert!(matches!(
+            VideoSessionResources::<H265Codec>::validate_against_capabilities(
+                &caps,
+                &make_params(1922, 1080),
+            ),
+            Err(VulkanDecoderError::InvalidInputData(_))
+        ));
+        assert!(matches!(
+            VideoSessionResources::<H265Codec>::validate_against_capabilities(
+                &caps,
+                &make_params(1920, 1088),
+            ),
+            Err(VulkanDecoderError::InvalidInputData(_))
+        ));
+        assert!(matches!(
+            VideoSessionResources::<H265Codec>::validate_against_capabilities(
+                &caps,
+                &make_params(32, 64),
+            ),
+            Err(VulkanDecoderError::InvalidInputData(_))
+        ));
     }
 }

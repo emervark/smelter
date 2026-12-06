@@ -789,17 +789,6 @@ impl Sps {
         self.bit_depth_chroma_minus8 + 8
     }
 
-    /// `ChromaArrayType` (ITU-T H.265 §7.4.3.2.1).
-    #[inline]
-    #[allow(dead_code)]
-    pub(crate) fn chroma_array_type(&self) -> u8 {
-        if self.separate_colour_plane_flag {
-            0
-        } else {
-            self.chroma_format_idc
-        }
-    }
-
     /// `MinCbLog2SizeY = log2_min_luma_coding_block_size_minus3 + 3`.
     #[inline]
     pub(crate) fn min_cb_log2_size_y(&self) -> u8 {

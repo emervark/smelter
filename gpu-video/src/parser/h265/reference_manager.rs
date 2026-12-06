@@ -60,6 +60,10 @@ pub(crate) struct DecodeInformationH265 {
     pub(crate) max_num_reorder_frames: u64,
     pub(crate) flush_behavior: FrameFlushBehavior,
     pub(crate) pic_output_flag: bool,
+    /// `true` for IRAP pictures with `NoRaslOutputFlag == 1` whose slice header sets
+    /// `no_output_of_prior_pics_flag == 1`, instructing the backend to discard buffered
+    /// prior output frames instead of flushing them.
+    pub(crate) no_output_of_prior_pics: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -84,6 +88,7 @@ pub(crate) enum DecoderInstructionH265 {
 struct RetainedReference {
     id: ReferenceId,
     pic_order_cnt_val: i32,
+    is_long_term: bool,
 }
 
 /// Stateful HEVC DPB / RPS reference manager converting [`AccessUnitH265`]s into
@@ -120,11 +125,14 @@ impl ReferenceContextH265 {
         id
     }
 
-    fn find_short_term(&self, poc: i32) -> Option<RetainedReference> {
-        self.retained_references
-            .iter()
-            .copied()
-            .find(|r| r.pic_order_cnt_val == poc)
+    fn find_short_term(
+        &self,
+        poc: i32,
+        marked_long_term: &FxHashSet<ReferenceId>,
+    ) -> Option<RetainedReference> {
+        self.retained_references.iter().copied().find(|r| {
+            !r.is_long_term && !marked_long_term.contains(&r.id) && r.pic_order_cnt_val == poc
+        })
     }
 
     fn find_long_term(&self, lt: LongTermPoc, max_poc_lsb: i32) -> Option<RetainedReference> {
@@ -161,7 +169,9 @@ impl ReferenceContextH265 {
                 ParsedNaluH265::Slice(_) => {
                     saw_slice = true;
                 }
-                ParsedNaluH265::Other(NalUnitType::Eos | NalUnitType::Eob) => {
+                ParsedNaluH265::Other(NalUnitType::Eos | NalUnitType::Eob)
+                    if nalu.header.nuh_layer_id == 0 =>
+                {
                     if saw_slice {
                         trailing_eos = true;
                     } else {
@@ -262,10 +272,7 @@ impl ReferenceContextH265 {
 
         self.active_bit_depth = Some(pic_bit_depth);
 
-        // Per ITU-T H.265 §7.4.2.2, an SLNR picture at a temporal sub-layer lower than
-        // `sps_max_sub_layers_minus1` may still be referenced by higher temporal sub-layers.
-        let is_reference = pic_order.is_reference
-            || first_slice.nal_header.temporal_id < sps.sps_max_sub_layers_minus1;
+        let is_reference = pic_order.is_reference;
 
         let max_sub_layer = usize::from(sps.sps_max_sub_layers_minus1);
         let max_num_reorder_frames =
@@ -285,10 +292,13 @@ impl ReferenceContextH265 {
             };
 
             let reference_id = self.next_reference_id();
-            self.retained_references.push(RetainedReference {
-                id: reference_id,
-                pic_order_cnt_val: pic_order.pic_order_cnt_val,
-            });
+            if is_reference {
+                self.retained_references.push(RetainedReference {
+                    id: reference_id,
+                    pic_order_cnt_val: pic_order.pic_order_cnt_val,
+                    is_long_term: false,
+                });
+            }
 
             let decode_info = Box::new(DecodeInformationH265 {
                 bitstream,
@@ -311,6 +321,7 @@ impl ReferenceContextH265 {
                 max_num_reorder_frames,
                 flush_behavior,
                 pic_output_flag: indep.pic_output_flag,
+                no_output_of_prior_pics: first_slice.header.no_output_of_prior_pics_flag,
             });
 
             instructions.push(DecoderInstructionH265::Decode {
@@ -318,6 +329,11 @@ impl ReferenceContextH265 {
                 reference_id,
                 reset_session: true,
             });
+            if !is_reference {
+                instructions.push(DecoderInstructionH265::Drop {
+                    reference_ids: vec![reference_id],
+                });
+            }
 
             return Ok(instructions);
         }
@@ -342,8 +358,12 @@ impl ReferenceContextH265 {
             )));
         }
 
+        // ITU-T H.265 §8.3.2: resolve LtCurr and LtFoll first and mark every matched picture
+        // as "used for long-term reference", then resolve StCurrBefore, StCurrAfter, and StFoll
+        // only against pictures that are still marked "used for short-term reference".
         let max_poc_lsb = sps.max_pic_order_cnt_lsb();
         let mut retained_ids = FxHashSet::default();
+        let mut marked_long_term = FxHashSet::default();
         let mut reference_pictures = Vec::new();
         let mut push_ref = |entry: RetainedReference, is_long_term: bool| {
             if retained_ids.insert(entry.id) {
@@ -355,10 +375,36 @@ impl ReferenceContextH265 {
             }
         };
 
+        let mut ref_pic_set_lt_curr = Vec::with_capacity(pic_order.rps.poc_lt_curr.len());
+        for &lt in &pic_order.rps.poc_lt_curr {
+            match self.find_long_term(lt, max_poc_lsb) {
+                Some(entry) => {
+                    marked_long_term.insert(entry.id);
+                    push_ref(entry, true);
+                    ref_pic_set_lt_curr.push(Some(entry.id));
+                }
+                None => {
+                    if self.corrupted_state_handling == CorruptedStateHandling::Strict {
+                        self.detected_corrupted_state = true;
+                        return Err(ReferenceManagementError::CorruptedState);
+                    }
+                    tracing::debug!(?lt, "Missing long-term LtCurr reference in tolerant mode");
+                    ref_pic_set_lt_curr.push(None);
+                }
+            }
+        }
+
+        for &lt in &pic_order.rps.poc_lt_foll {
+            if let Some(entry) = self.find_long_term(lt, max_poc_lsb) {
+                marked_long_term.insert(entry.id);
+                push_ref(entry, true);
+            }
+        }
+
         let mut ref_pic_set_st_curr_before =
             Vec::with_capacity(pic_order.rps.poc_st_curr_before.len());
         for &poc in &pic_order.rps.poc_st_curr_before {
-            match self.find_short_term(poc) {
+            match self.find_short_term(poc, &marked_long_term) {
                 Some(entry) => {
                     push_ref(entry, false);
                     ref_pic_set_st_curr_before.push(Some(entry.id));
@@ -380,7 +426,7 @@ impl ReferenceContextH265 {
         let mut ref_pic_set_st_curr_after =
             Vec::with_capacity(pic_order.rps.poc_st_curr_after.len());
         for &poc in &pic_order.rps.poc_st_curr_after {
-            match self.find_short_term(poc) {
+            match self.find_short_term(poc, &marked_long_term) {
                 Some(entry) => {
                     push_ref(entry, false);
                     ref_pic_set_st_curr_after.push(Some(entry.id));
@@ -399,41 +445,21 @@ impl ReferenceContextH265 {
             }
         }
 
-        let mut ref_pic_set_lt_curr = Vec::with_capacity(pic_order.rps.poc_lt_curr.len());
-        for &lt in &pic_order.rps.poc_lt_curr {
-            match self.find_long_term(lt, max_poc_lsb) {
-                Some(entry) => {
-                    push_ref(entry, true);
-                    ref_pic_set_lt_curr.push(Some(entry.id));
-                }
-                None => {
-                    if self.corrupted_state_handling == CorruptedStateHandling::Strict {
-                        self.detected_corrupted_state = true;
-                        return Err(ReferenceManagementError::CorruptedState);
-                    }
-                    tracing::debug!(?lt, "Missing long-term LtCurr reference in tolerant mode");
-                    ref_pic_set_lt_curr.push(None);
-                }
-            }
-        }
-
         for &poc in &pic_order.rps.poc_st_foll {
-            if let Some(entry) = self.find_short_term(poc) {
+            if let Some(entry) = self.find_short_term(poc, &marked_long_term) {
                 push_ref(entry, false);
             }
         }
 
-        for &lt in &pic_order.rps.poc_lt_foll {
-            if let Some(entry) = self.find_long_term(lt, max_poc_lsb) {
-                push_ref(entry, true);
-            }
-        }
-
-        // ITU-T H.265 §8.3.2: every picture in the DPB not present in any of the five RPS lists
-        // is marked "unused for reference" BEFORE decoding the current picture, freeing its DPB slot.
+        // ITU-T H.265 §8.3.2: mark pictures matched by LtCurr / LtFoll as long-term, and
+        // mark every picture in the DPB not present in any of the five RPS lists as
+        // "unused for reference" BEFORE decoding the current picture, freeing its DPB slot.
         let mut dropped_ids = Vec::new();
-        self.retained_references.retain(|entry| {
+        self.retained_references.retain_mut(|entry| {
             if retained_ids.contains(&entry.id) {
+                if marked_long_term.contains(&entry.id) {
+                    entry.is_long_term = true;
+                }
                 true
             } else {
                 dropped_ids.push(entry.id);
@@ -448,10 +474,13 @@ impl ReferenceContextH265 {
         }
 
         let reference_id = self.next_reference_id();
-        self.retained_references.push(RetainedReference {
-            id: reference_id,
-            pic_order_cnt_val: pic_order.pic_order_cnt_val,
-        });
+        if is_reference {
+            self.retained_references.push(RetainedReference {
+                id: reference_id,
+                pic_order_cnt_val: pic_order.pic_order_cnt_val,
+                is_long_term: false,
+            });
+        }
 
         let decode_info = Box::new(DecodeInformationH265 {
             bitstream,
@@ -474,6 +503,7 @@ impl ReferenceContextH265 {
             max_num_reorder_frames,
             flush_behavior: FrameFlushBehavior::None,
             pic_output_flag: indep.pic_output_flag,
+            no_output_of_prior_pics: false,
         });
 
         instructions.push(DecoderInstructionH265::Decode {
@@ -481,6 +511,11 @@ impl ReferenceContextH265 {
             reference_id,
             reset_session: false,
         });
+        if !is_reference {
+            instructions.push(DecoderInstructionH265::Drop {
+                reference_ids: vec![reference_id],
+            });
+        }
 
         Ok(instructions)
     }

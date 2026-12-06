@@ -8,9 +8,6 @@ pub(crate) const MAX_TILE_COLUMNS_MINUS1: u32 = 19;
 /// (`MaxTileRows = 22`) and Vulkan's `StdVideoH265PictureParameterSet::row_height_minus1[21]`.
 pub(crate) const MAX_TILE_ROWS_MINUS1: u32 = 21;
 
-/// Maximum `num_extra_slice_header_bits` in ITU-T H.265 §7.4.3.3.1.
-pub(crate) const MAX_EXTRA_SLICE_HEADER_BITS: u8 = 2;
-
 /// Tile configuration signaled in a PPS when `tiles_enabled_flag == 1`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TileParams {
@@ -127,15 +124,8 @@ impl Pps {
 
         let dependent_slice_segments_enabled_flag = r.read_bit()?;
         let output_flag_present_flag = r.read_bit()?;
+        // Per ITU-T H.265 §7.4.3.3.1, decoders shall allow any 3-bit value (0..=7).
         let num_extra_slice_header_bits = r.read_bits(3)? as u8;
-        if num_extra_slice_header_bits > MAX_EXTRA_SLICE_HEADER_BITS {
-            return Err(ParserErrorH265::OutOfRange {
-                field: "num_extra_slice_header_bits",
-                value: i64::from(num_extra_slice_header_bits),
-                min: 0,
-                max: i64::from(MAX_EXTRA_SLICE_HEADER_BITS),
-            });
-        }
 
         let sign_data_hiding_enabled_flag = r.read_bit()?;
         let cabac_init_present_flag = r.read_bit()?;

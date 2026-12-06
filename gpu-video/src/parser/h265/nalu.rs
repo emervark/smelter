@@ -140,12 +140,6 @@ impl NalUnitType {
         }
     }
 
-    /// Returns `true` if this is a VCL NAL unit (`nal_unit_type <= 31`).
-    #[allow(dead_code)]
-    pub(crate) fn is_vcl(self) -> bool {
-        self.raw() <= 31
-    }
-
     /// Returns `true` if this is a coded slice segment NAL type recognized in
     /// ITU-T H.265 v1-v8 (TRAIL, TSA, STSA, RADL, RASL, BLA, IDR, CRA).
     pub(crate) fn is_slice_segment(self) -> bool {
@@ -160,18 +154,6 @@ impl NalUnitType {
     /// Returns `true` if this is an IDR picture (`IDR_W_RADL` or `IDR_N_LP`).
     pub(crate) fn is_idr(self) -> bool {
         matches!(self, Self::IdrWRadl | Self::IdrNLp)
-    }
-
-    /// Returns `true` if this is a BLA picture (`BLA_W_LP`, `BLA_W_RADL`, or `BLA_N_LP`).
-    #[allow(dead_code)]
-    pub(crate) fn is_bla(self) -> bool {
-        matches!(self, Self::BlaWLp | Self::BlaWRadl | Self::BlaNLp)
-    }
-
-    /// Returns `true` if this is a CRA picture (`CRA_NUT`).
-    #[allow(dead_code)]
-    pub(crate) fn is_cra(self) -> bool {
-        matches!(self, Self::CraNut)
     }
 
     /// Returns `true` if this is a RASL picture (`RASL_N` or `RASL_R`).

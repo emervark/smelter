@@ -1,9 +1,9 @@
 use std::sync::Arc;
 
 use super::{
-    ParserErrorH265, ParserH265,
+    BitstreamError, ParserErrorH265, ParserH265, ParserOptionsH265,
     au_splitter::{AccessUnitH265, ParsedNaluH265},
-    bitstream::{BitReader, BitstreamError, extract_rbsp},
+    bitstream::{BitReader, extract_rbsp},
     common::{
         DEFAULT_SCALING_LIST_4X4, DEFAULT_SCALING_LIST_8X8_INTER, DEFAULT_SCALING_LIST_8X8_INTRA,
         ScalingLists, ShortTermRefPicSet,
@@ -16,10 +16,9 @@ use super::{
     vps::Vps,
 };
 
-const MAIN8_OPENGOP: &[u8] =
-    include_bytes!("../../../tests/hevc_fixtures/main8_bframes_opengop.hevc");
-const MAIN10: &[u8] = include_bytes!("../../../tests/hevc_fixtures/main10.hevc");
-const MAIN8_NVENC: &[u8] = include_bytes!("../../../tests/hevc_fixtures/main8_nvenc.hevc");
+const MAIN8_OPENGOP: &[u8] = include_bytes!("test_data/main8_bframes_opengop.hevc");
+const MAIN10: &[u8] = include_bytes!("test_data/main10.hevc");
+const MAIN8_NVENC: &[u8] = include_bytes!("test_data/main8_nvenc.hevc");
 
 /// Small MSB-first bit writer for constructing synthetic HEVC RBSP/NAL payloads in tests.
 #[derive(Default)]
@@ -102,7 +101,7 @@ fn make_nal_header(nal_type: NalUnitType, layer_id: u8, temporal_id: u8) -> [u8;
 }
 
 fn parse_all_aus(stream: &[u8], chunk_size: usize) -> Vec<AccessUnitH265> {
-    let mut parser = ParserH265::new();
+    let mut parser = ParserH265::new(ParserOptionsH265::default());
     let mut aus = Vec::new();
     for chunk in stream.chunks(chunk_size) {
         aus.extend(parser.parse(chunk, None).unwrap());
@@ -112,7 +111,7 @@ fn parse_all_aus(stream: &[u8], chunk_size: usize) -> Vec<AccessUnitH265> {
 }
 
 fn parse_stream_with_params(stream: &[u8]) -> (ParserH265, Vec<AccessUnitH265>) {
-    let mut parser = ParserH265::new();
+    let mut parser = ParserH265::default();
     let mut aus = parser.parse(stream, None).unwrap();
     aus.extend(parser.flush().unwrap());
     (parser, aus)
@@ -206,7 +205,7 @@ fn rbsp_extraction_and_bit_reader() {
         vec![0x00, 0x00, 0x00, 0x03]
     );
 
-    // Roundtrip u(n), ue(v), se(v), bit_position, byte_align, more_rbsp_data.
+    // Roundtrip u(n), ue(v), se(v), bit_position.
     let mut w = BitWriter::default();
     w.write_bits(0b10110, 5);
     w.write_ue(0);
@@ -224,7 +223,6 @@ fn rbsp_extraction_and_bit_reader() {
     let rbsp = w.into_bytes();
 
     let mut r = BitReader::new(&rbsp);
-    assert!(r.more_rbsp_data());
     assert_eq!(r.bit_position(), 0);
     assert_eq!(r.read_bits(5).unwrap(), 0b10110);
     assert_eq!(r.bit_position(), 5);
@@ -240,17 +238,9 @@ fn rbsp_extraction_and_bit_reader() {
     assert_eq!(r.read_se().unwrap(), -14);
     assert_eq!(r.read_se().unwrap(), i32::MAX / 2);
     assert_eq!(r.read_se().unwrap(), i32::MIN / 2);
-    assert!(!r.more_rbsp_data());
     r.read_rbsp_trailing_bits().unwrap();
     assert!(r.is_byte_aligned());
     assert_eq!(r.bits_remaining(), 0);
-
-    // byte_align advances to next byte boundary.
-    let mut r2 = BitReader::new(&[0xFF, 0xA5]);
-    assert_eq!(r2.read_bits(3).unwrap(), 0b111);
-    r2.byte_align().unwrap();
-    assert_eq!(r2.bit_position(), 8);
-    assert_eq!(r2.read_bits(8).unwrap(), 0xA5);
 }
 
 #[test]
@@ -1883,21 +1873,67 @@ fn malformed_inputs_return_errors_without_panicking() {
         })
     ));
 
-    // 6. Out-of-bounds num_extra_slice_header_bits = 7 in PPS.
+    // 6. num_extra_slice_header_bits = 7 in PPS is permitted by ITU-T H.265 §7.4.3.3.1
+    // (decoders shall allow all 3-bit values 0..=7) and skipped in slice headers.
     let mut wp = BitWriter::default();
     wp.write_ue(0); // pps_id
     wp.write_ue(0); // sps_id
     wp.write_bit(false); // dependent
     wp.write_bit(false); // output_flag
-    wp.write_bits(7, 3); // num_extra_slice_header_bits = 7 (max is 2)
+    wp.write_bits(7, 3); // num_extra_slice_header_bits = 7
+    wp.write_bit(false); // sign_data_hiding
+    wp.write_bit(false); // cabac_init
+    wp.write_ue(0); // l0_default
+    wp.write_ue(0); // l1_default
+    wp.write_se(0); // init_qp
+    wp.write_bit(false); // constrained_intra
+    wp.write_bit(false); // transform_skip
+    wp.write_bit(false); // cu_qp_delta
+    wp.write_se(0); // cb_qp
+    wp.write_se(0); // cr_qp
+    wp.write_bit(false); // slice_chroma_qp
+    wp.write_bit(false); // weighted_pred
+    wp.write_bit(false); // weighted_bipred
+    wp.write_bit(false); // transquant_bypass
+    wp.write_bit(false); // tiles
+    wp.write_bit(false); // entropy_coding_sync
+    wp.write_bit(true); // loop_filter_across_slices
+    wp.write_bit(false); // deblocking_control
+    wp.write_bit(false); // pps_scaling_list
+    wp.write_bit(false); // lists_modification
+    wp.write_ue(0); // parallel_merge
+    wp.write_bit(false); // slice_header_ext
+    wp.write_bit(false); // pps_ext
     wp.write_rbsp_trailing_bits();
-    assert!(matches!(
-        Pps::parse(&wp.into_bytes()),
-        Err(ParserErrorH265::OutOfRange {
-            field: "num_extra_slice_header_bits",
-            ..
-        })
-    ));
+    let pps_extra = Arc::new(Pps::parse(&wp.into_bytes()).unwrap());
+    assert_eq!(pps_extra.num_extra_slice_header_bits, 7);
+
+    let sps0 = parse_stream_with_params(MAIN8_OPENGOP)
+        .0
+        .nal_parser()
+        .get_sps(0)
+        .unwrap()
+        .clone();
+    let mut ws_extra = BitWriter::default();
+    ws_extra.write_bit(true); // first_slice_segment_in_pic_flag
+    ws_extra.write_bit(false); // no_output_of_prior_pics_flag
+    ws_extra.write_ue(0); // pps_id
+    ws_extra.write_bits(0b1010101, 7); // 7 extra slice header bits
+    ws_extra.write_ue(2); // slice_type = I
+    ws_extra.write_rbsp_trailing_bits();
+    let idr_hdr = NalUnitHeader {
+        nal_unit_type: NalUnitType::IdrNLp,
+        nuh_layer_id: 0,
+        temporal_id: 0,
+    };
+    let (sh_extra, _, _) = SliceSegmentHeader::parse(
+        idr_hdr,
+        &ws_extra.into_bytes(),
+        |_| Some(Arc::clone(&pps_extra)),
+        |_| Some(Arc::clone(&sps0)),
+    )
+    .unwrap();
+    assert_eq!(sh_extra.independent.unwrap().slice_type, SliceType::I);
 
     // 7. Absurd num_tile_columns_minus1 = 500 in PPS.
     let mut wt = BitWriter::default();
@@ -2203,4 +2239,543 @@ fn pps_tiles_deblocking_and_range_extension() {
     assert_eq!(&rext.cr_qp_offset_list[..2], &[5, -3]);
     assert_eq!(rext.log2_sao_offset_scale_luma, 1);
     assert_eq!(rext.log2_sao_offset_scale_chroma, 2);
+}
+
+#[test]
+fn short_term_rps_overflow_and_derived_delta_bounds() {
+    // num_negative_pics = 1, num_positive_pics = u32::MAX (must not overflow usize on 32-bit).
+    let mut w = BitWriter::default();
+    w.write_ue(1); // num_negative_pics
+    w.write_ue(u32::MAX - 1); // huge num_positive_pics
+    let bytes = w.into_bytes();
+    assert!(matches!(
+        ShortTermRefPicSet::parse(&mut BitReader::new(&bytes), 0, 1, &[], 15),
+        Err(ParserErrorH265::OutOfRange {
+            field: "num_positive_pics",
+            ..
+        })
+    ));
+
+    // Derived delta_poc_s0_minus1 > u16::MAX must return an error, never truncate to 0.
+    let mut w_ref = BitWriter::default();
+    w_ref.write_ue(2); // num_negative_pics
+    w_ref.write_ue(2); // num_positive_pics
+    w_ref.write_ue(32_767); // -32768
+    w_ref.write_bit(true);
+    w_ref.write_ue(32_767); // -65536
+    w_ref.write_bit(true);
+    w_ref.write_ue(32_767); // +32768
+    w_ref.write_bit(true);
+    w_ref.write_ue(32_767); // +65536
+    w_ref.write_bit(true);
+    let ref_bytes = w_ref.into_bytes();
+    let ref_rps =
+        ShortTermRefPicSet::parse(&mut BitReader::new(&ref_bytes), 0, 2, &[], 15).unwrap();
+
+    // Shift by -32768 and keep only j=1 (-65536 - 32768 = -98304 -> diff = 98303 > u16::MAX).
+    let mut w_neg = BitWriter::default();
+    w_neg.write_bit(true); // inter_ref_pic_set_prediction_flag
+    w_neg.write_bit(true); // delta_rps_sign = negative
+    w_neg.write_ue(32_767); // abs_delta_rps_minus1 => delta_rps = -32768
+    // j=0 (-32768): drop
+    w_neg.write_bit(false);
+    w_neg.write_bit(false);
+    // j=1 (-65536): keep => d_poc = -98304
+    w_neg.write_bit(true);
+    // j=2 (+32768), j=3 (+65536), j=4 (0): drop
+    for _ in 2..=4 {
+        w_neg.write_bit(false);
+        w_neg.write_bit(false);
+    }
+    let neg_bytes = w_neg.into_bytes();
+    assert!(matches!(
+        ShortTermRefPicSet::parse(
+            &mut BitReader::new(&neg_bytes),
+            1,
+            2,
+            std::slice::from_ref(&ref_rps),
+            15,
+        ),
+        Err(ParserErrorH265::InvalidShortTermRps(_))
+    ));
+
+    // Shift by +32768 and keep only j=3 (+65536 + 32768 = +98304 -> diff = 98303 > u16::MAX).
+    let mut w_pos = BitWriter::default();
+    w_pos.write_bit(true); // inter_ref_pic_set_prediction_flag
+    w_pos.write_bit(false); // delta_rps_sign = positive
+    w_pos.write_ue(32_767); // delta_rps = +32768
+    // j=0, j=1, j=2: drop
+    for _ in 0..3 {
+        w_pos.write_bit(false);
+        w_pos.write_bit(false);
+    }
+    // j=3 (+65536): keep => d_poc = +98304
+    w_pos.write_bit(true);
+    // j=4 (0): drop
+    w_pos.write_bit(false);
+    w_pos.write_bit(false);
+    let pos_bytes = w_pos.into_bytes();
+    assert!(matches!(
+        ShortTermRefPicSet::parse(&mut BitReader::new(&pos_bytes), 1, 2, &[ref_rps], 15),
+        Err(ParserErrorH265::InvalidShortTermRps(_))
+    ));
+}
+
+#[test]
+fn au_splitter_layer_id_filtering_and_flush_clears_non_vcl() {
+    let orig_aus = parse_all_aus(MAIN8_OPENGOP, MAIN8_OPENGOP.len());
+    let vps_nal = orig_aus[0].nalus[0].raw_bytes.clone();
+    let sps_nal = orig_aus[0].nalus[1].raw_bytes.clone();
+
+    // PPS with dependent_slice_segments_enabled_flag = 1 so we can have a 2-slice base picture.
+    let mut wp = BitWriter::default();
+    wp.write_ue(0);
+    wp.write_ue(0);
+    wp.write_bit(true); // dependent_slice_segments_enabled_flag
+    wp.write_bit(false);
+    wp.write_bits(0, 3);
+    wp.write_bit(false);
+    wp.write_bit(false);
+    wp.write_ue(0);
+    wp.write_ue(0);
+    wp.write_se(0);
+    wp.write_bit(false);
+    wp.write_bit(false);
+    wp.write_bit(false);
+    wp.write_se(0);
+    wp.write_se(0);
+    wp.write_bit(false);
+    wp.write_bit(false);
+    wp.write_bit(false);
+    wp.write_bit(false);
+    wp.write_bit(false);
+    wp.write_bit(false);
+    wp.write_bit(true);
+    wp.write_bit(false);
+    wp.write_bit(false);
+    wp.write_bit(false);
+    wp.write_ue(0);
+    wp.write_bit(false);
+    wp.write_bit(false);
+    wp.write_rbsp_trailing_bits();
+
+    let wrap_nal = |nal_type: NalUnitType, layer_id: u8, rbsp: &[u8]| -> Vec<u8> {
+        let mut out = vec![0, 0, 0, 1];
+        out.extend_from_slice(&make_nal_header(nal_type, layer_id, 0));
+        out.extend_from_slice(&insert_emulation_prevention(rbsp));
+        out
+    };
+
+    let pps_nal = wrap_nal(NalUnitType::Pps, 0, &wp.into_bytes());
+
+    // Base-layer IDR slice 0 (first=1) and slice 1 (first=0, dependent=1, addr=1).
+    let mut ws0 = BitWriter::default();
+    ws0.write_bit(true);
+    ws0.write_bit(false);
+    ws0.write_ue(0);
+    ws0.write_ue(2);
+    ws0.write_rbsp_trailing_bits();
+    let s0_nal = wrap_nal(NalUnitType::IdrNLp, 0, &ws0.into_bytes());
+
+    let mut ws1 = BitWriter::default();
+    ws1.write_bit(false);
+    ws1.write_bit(false);
+    ws1.write_ue(0);
+    ws1.write_bit(true);
+    ws1.write_bits(1, 5);
+    ws1.write_rbsp_trailing_bits();
+    let s1_nal = wrap_nal(NalUnitType::IdrNLp, 0, &ws1.into_bytes());
+
+    // Non-base-layer slice (nuh_layer_id = 1) with arbitrary garbage payload and non-base AUD.
+    let enh_slice_nal = wrap_nal(NalUnitType::TrailR, 1, &[0xFF, 0x00, 0xAA]);
+    let enh_aud_nal = wrap_nal(NalUnitType::Aud, 1, &[0x10]);
+    let base_aud_nal = wrap_nal(NalUnitType::Aud, 0, &[0x10]);
+    let prefix_sei_nal = wrap_nal(NalUnitType::PrefixSei, 0, &[0x80]);
+
+    // 1. flush() without VCL must clear buffered non-VCL NALUs so they don't leak into the next AU.
+    let mut parser = ParserH265::new(ParserOptionsH265::default());
+    let mut pre_flush = Vec::new();
+    pre_flush.extend_from_slice(&base_aud_nal);
+    pre_flush.extend_from_slice(&prefix_sei_nal);
+    assert!(parser.parse(&pre_flush, None).unwrap().is_empty());
+    assert!(parser.flush().unwrap().is_empty());
+
+    // 2. Feed VPS, SPS, PPS, slice 0, non-base AUD (layer 1), non-base slice (layer 1), slice 1,
+    //    then base AUD (layer 0), then a second IDR.
+    //    The non-base AUD and non-base slice must NOT split AU 0, and non-base slice must be Other.
+    let mut stream = Vec::new();
+    stream.extend_from_slice(&vps_nal);
+    stream.extend_from_slice(&sps_nal);
+    stream.extend_from_slice(&pps_nal);
+    stream.extend_from_slice(&s0_nal);
+    stream.extend_from_slice(&enh_aud_nal);
+    stream.extend_from_slice(&enh_slice_nal);
+    stream.extend_from_slice(&s1_nal);
+    stream.extend_from_slice(&base_aud_nal);
+    stream.extend_from_slice(&s0_nal);
+
+    let mut aus = parser.parse(&stream, None).unwrap();
+    aus.extend(parser.flush().unwrap());
+    assert_eq!(aus.len(), 2);
+
+    // AU 0 must start with VPS (no leaked pre-flush AUD/SEI) and contain both base slices only.
+    assert_eq!(aus[0].nalus[0].header.nal_unit_type, NalUnitType::Vps);
+    assert_eq!(aus[0].slices().count(), 2);
+    assert!(aus[0].nalus.iter().any(|n| {
+        n.header.nuh_layer_id == 1 && matches!(n.parsed, ParsedNaluH265::Other(NalUnitType::TrailR))
+    }));
+
+    // AU 1 starts at the layer-0 AUD.
+    assert_eq!(aus[1].nalus[0].header.nal_unit_type, NalUnitType::Aud);
+    assert_eq!(aus[1].nalus[0].header.nuh_layer_id, 0);
+    assert_eq!(aus[1].slices().count(), 1);
+}
+
+#[test]
+fn poc_rps_sublayer_non_reference_classification() {
+    let (parser, _) = parse_stream_with_params(MAIN8_OPENGOP);
+    let mut sps = parser.nal_parser().get_sps(0).unwrap().as_ref().clone();
+    let pps = parser.nal_parser().get_pps(0).unwrap().clone();
+
+    sps.sps_max_sub_layers_minus1 = 2;
+    let sps = Arc::new(sps);
+
+    let make_non_idr = |nal_type: NalUnitType, temporal_id: u8, poc_lsb: u16| {
+        let mut w = BitWriter::default();
+        w.write_bit(true); // first_slice_segment_in_pic_flag
+        w.write_ue(0); // pps_id
+        w.write_ue(0); // B-slice
+        w.write_bits(u64::from(poc_lsb), 8);
+        w.write_bit(false); // inline st_rps
+        w.write_ue(0);
+        w.write_ue(0);
+        w.write_bit(false); // temporal_mvp
+        w.write_rbsp_trailing_bits();
+
+        let hdr = NalUnitHeader {
+            nal_unit_type: nal_type,
+            nuh_layer_id: 0,
+            temporal_id,
+        };
+        let (sh, _, _) = SliceSegmentHeader::parse(
+            hdr,
+            &w.into_bytes(),
+            |_| Some(Arc::clone(&pps)),
+            |_| Some(Arc::clone(&sps)),
+        )
+        .unwrap();
+        (hdr, sh)
+    };
+
+    let mut tracker = PocRpsTracker::new();
+    // SLNR at temporal_id < sps_max_sub_layers_minus1 (2) is still a reference picture.
+    let (h, s) = make_non_idr(NalUnitType::TrailN, 0, 1);
+    assert!(tracker.process_picture(h, &s, &sps).unwrap().is_reference);
+    let (h, s) = make_non_idr(NalUnitType::TrailN, 1, 2);
+    assert!(tracker.process_picture(h, &s, &sps).unwrap().is_reference);
+    let (h, s) = make_non_idr(NalUnitType::RadlN, 1, 3);
+    assert!(tracker.process_picture(h, &s, &sps).unwrap().is_reference);
+
+    // SLNR at temporal_id == sps_max_sub_layers_minus1 (2) is non-reference.
+    let (h, s) = make_non_idr(NalUnitType::TrailN, 2, 4);
+    assert!(!tracker.process_picture(h, &s, &sps).unwrap().is_reference);
+    let (h, s) = make_non_idr(NalUnitType::RadlN, 2, 5);
+    assert!(!tracker.process_picture(h, &s, &sps).unwrap().is_reference);
+    let (h, s) = make_non_idr(NalUnitType::RaslN, 2, 6);
+    assert!(!tracker.process_picture(h, &s, &sps).unwrap().is_reference);
+
+    // Non-SLNR at temporal_id == sps_max_sub_layers_minus1 (2) is a reference picture.
+    let (h, s) = make_non_idr(NalUnitType::TrailR, 2, 7);
+    assert!(tracker.process_picture(h, &s, &sps).unwrap().is_reference);
+}
+
+#[cfg(vulkan)]
+#[test]
+fn reference_manager_lt_before_st_non_ref_exclusion_and_no_output_of_prior_pics() {
+    use crate::{
+        device::CorruptedStateHandling,
+        parser::{
+            h265::{
+                au_splitter::NaluH265,
+                reference_manager::{DecoderInstructionH265, ReferenceContextH265},
+                slice::SliceSegment,
+            },
+            reference_manager::ReferenceManagementError,
+        },
+    };
+
+    let (parser, _) = parse_stream_with_params(MAIN8_OPENGOP);
+    let mut sps = parser.nal_parser().get_sps(0).unwrap().as_ref().clone();
+    sps.log2_max_pic_order_cnt_lsb_minus4 = 0; // MaxPicOrderCntLsb = 16
+    sps.long_term_ref_pics_present_flag = true;
+    sps.long_term_ref_pics = Vec::new();
+    let sps = Arc::new(sps);
+    let pps = parser.nal_parser().get_pps(0).unwrap().clone();
+
+    let make_au = |nal_type: NalUnitType,
+                   temporal_id: u8,
+                   no_output_prior: bool,
+                   poc_lsb: u16,
+                   st_neg: &[(u32, bool)],
+                   lt_pics: &[(u16, bool)]|
+     -> AccessUnitH265 {
+        let mut w = BitWriter::default();
+        w.write_bit(true); // first_slice_segment_in_pic_flag
+        if nal_type.is_irap() {
+            w.write_bit(no_output_prior);
+        }
+        w.write_ue(0); // pps_id
+        w.write_ue(if nal_type.is_irap() { 2 } else { 1 }); // I or P
+        if !nal_type.is_idr() {
+            w.write_bits(u64::from(poc_lsb), 4);
+            w.write_bit(false); // inline st_rps
+            w.write_ue(st_neg.len() as u32);
+            w.write_ue(0); // num_positive_pics
+            for &(delta_minus1, used) in st_neg {
+                w.write_ue(delta_minus1);
+                w.write_bit(used);
+            }
+            // long_term_ref_pics (sps has 0 LT entries so num_long_term_sps is omitted).
+            w.write_ue(lt_pics.len() as u32);
+            for &(lt_lsb, used) in lt_pics {
+                w.write_bits(u64::from(lt_lsb), 4);
+                w.write_bit(used);
+                w.write_bit(false); // delta_poc_msb_present_flag = 0
+            }
+            w.write_bit(false); // temporal_mvp
+        }
+        w.write_rbsp_trailing_bits();
+        let rbsp = w.into_bytes();
+
+        let header = NalUnitHeader {
+            nal_unit_type: nal_type,
+            nuh_layer_id: 0,
+            temporal_id,
+        };
+        let (slice_header, pps_arc, sps_arc) = SliceSegmentHeader::parse(
+            header,
+            &rbsp,
+            |_| Some(Arc::clone(&pps)),
+            |_| Some(Arc::clone(&sps)),
+        )
+        .unwrap();
+
+        let mut raw = vec![0, 0, 0, 1];
+        raw.extend_from_slice(&make_nal_header(nal_type, 0, temporal_id));
+        raw.extend_from_slice(&insert_emulation_prevention(&rbsp));
+
+        AccessUnitH265 {
+            nalus: vec![NaluH265 {
+                header,
+                parsed: ParsedNaluH265::Slice(Box::new(SliceSegment {
+                    nal_header: header,
+                    header: slice_header,
+                    sps: sps_arc,
+                    pps: pps_arc,
+                })),
+                raw_bytes: raw.into_boxed_slice(),
+                pts: None,
+            }]
+            .into_boxed_slice(),
+        }
+    };
+
+    // --- Test A: no_output_of_prior_pics on IRAPs ---
+    let mut ctx = ReferenceContextH265::new(CorruptedStateHandling::Strict);
+    // IDR (NoRaslOutputFlag=1) with no_output_of_prior_pics_flag = true.
+    let instrs = ctx
+        .put_access_unit(make_au(NalUnitType::IdrNLp, 0, true, 0, &[], &[]))
+        .unwrap();
+    let DecoderInstructionH265::Decode {
+        decode_info,
+        reset_session,
+        ..
+    } = &instrs[0]
+    else {
+        panic!("expected Decode");
+    };
+    assert!(*reset_session);
+    assert!(decode_info.no_output_of_prior_pics);
+
+    // Open-GOP CRA (NoRaslOutputFlag=0) with no_output_of_prior_pics_flag = true -> must be false.
+    let instrs = ctx
+        .put_access_unit(make_au(NalUnitType::CraNut, 0, true, 2, &[(1, false)], &[]))
+        .unwrap();
+    let DecoderInstructionH265::Decode {
+        decode_info,
+        reset_session,
+        ..
+    } = &instrs[0]
+    else {
+        panic!("expected Decode");
+    };
+    assert!(!*reset_session);
+    assert!(!decode_info.no_output_of_prior_pics);
+
+    // CRA after EOS (NoRaslOutputFlag=1) with no_output_of_prior_pics_flag = true -> must be true.
+    let eos_au = AccessUnitH265 {
+        nalus: vec![NaluH265 {
+            header: NalUnitHeader {
+                nal_unit_type: NalUnitType::Eos,
+                nuh_layer_id: 0,
+                temporal_id: 0,
+            },
+            parsed: ParsedNaluH265::Other(NalUnitType::Eos),
+            raw_bytes: vec![0, 0, 0, 1, 72, 1].into_boxed_slice(),
+            pts: None,
+        }]
+        .into_boxed_slice(),
+    };
+    assert!(ctx.put_access_unit(eos_au).unwrap().is_empty());
+    let instrs = ctx
+        .put_access_unit(make_au(NalUnitType::CraNut, 0, true, 4, &[], &[]))
+        .unwrap();
+    let DecoderInstructionH265::Decode {
+        decode_info,
+        reset_session,
+        ..
+    } = &instrs[0]
+    else {
+        panic!("expected Decode");
+    };
+    assert!(*reset_session);
+    assert!(decode_info.no_output_of_prior_pics);
+
+    // --- Test B: Non-reference picture is not retained and emits immediate Drop ---
+    let mut ctx = ReferenceContextH265::new(CorruptedStateHandling::Strict);
+    let _ = ctx
+        .put_access_unit(make_au(NalUnitType::IdrNLp, 0, false, 0, &[], &[]))
+        .unwrap();
+    // TRAIL_N at temporal_id=0 (sps_max_sub_layers_minus1=0) -> non-reference!
+    let instrs = ctx
+        .put_access_unit(make_au(NalUnitType::TrailN, 0, false, 1, &[(0, true)], &[]))
+        .unwrap();
+    assert_eq!(instrs.len(), 2);
+    let DecoderInstructionH265::Decode {
+        decode_info,
+        reference_id: non_ref_id,
+        ..
+    } = &instrs[0]
+    else {
+        panic!("expected Decode");
+    };
+    assert!(!decode_info.is_reference);
+    assert!(!decode_info.no_output_of_prior_pics);
+    let DecoderInstructionH265::Drop { reference_ids } = &instrs[1] else {
+        panic!("expected immediate Drop after non-reference Decode");
+    };
+    assert_eq!(reference_ids, &[*non_ref_id]);
+
+    // Attempting to reference the non-reference picture (POC 1) must fail in Strict mode.
+    let err = ctx
+        .put_access_unit(make_au(NalUnitType::TrailR, 0, false, 2, &[(0, true)], &[]))
+        .unwrap_err();
+    assert!(matches!(err, ReferenceManagementError::CorruptedState));
+
+    // --- Test C: §8.3.2 LT resolved before ST, and LT pictures never match ST ---
+    let mut ctx = ReferenceContextH265::new(CorruptedStateHandling::Tolerant);
+    // POC 0 (IDR), then POC 2 (TRAIL_R, refs POC 0), then POC 4 (TRAIL_R, refs POC 2 & POC 0).
+    let idr_instrs = ctx
+        .put_access_unit(make_au(NalUnitType::IdrNLp, 0, false, 0, &[], &[]))
+        .unwrap();
+    let DecoderInstructionH265::Decode {
+        reference_id: id_poc0,
+        ..
+    } = idr_instrs[0]
+    else {
+        panic!("expected Decode");
+    };
+    let pic2_instrs = ctx
+        .put_access_unit(make_au(NalUnitType::TrailR, 0, false, 2, &[(1, true)], &[]))
+        .unwrap();
+    let DecoderInstructionH265::Decode {
+        reference_id: id_poc2,
+        ..
+    } = pic2_instrs[0]
+    else {
+        panic!("expected Decode");
+    };
+
+    // POC 4: marks POC 2 in LtFoll AND also lists POC 2 (-2) and POC 0 (-4) in StCurrBefore.
+    // §8.3.2 resolves LtFoll first (marking POC 2 long-term), so StCurrBefore must NOT match POC 2
+    // (only POC 0 matches StCurrBefore), and POC 2 must be reported with used_for_long_term_reference=true.
+    let pic4_instrs = ctx
+        .put_access_unit(make_au(
+            NalUnitType::TrailR,
+            0,
+            false,
+            4,
+            &[(1, true), (1, true)], // deltas -2 (POC 2) and -4 (POC 0)
+            &[(2, false)],           // LtFoll: POC LSB 2
+        ))
+        .unwrap();
+    let DecoderInstructionH265::Decode {
+        decode_info: info4,
+        reference_id: id_poc4,
+        ..
+    } = &pic4_instrs[0]
+    else {
+        panic!("expected Decode");
+    };
+    assert_eq!(info4.ref_pic_set_st_curr_before, vec![None, Some(id_poc0)]);
+    let ref_poc2 = info4
+        .reference_pictures
+        .iter()
+        .find(|r| r.id == id_poc2)
+        .expect("POC 2 retained via LtFoll");
+    assert!(ref_poc2.used_for_long_term_reference);
+    let ref_poc0 = info4
+        .reference_pictures
+        .iter()
+        .find(|r| r.id == id_poc0)
+        .expect("POC 0 retained via StCurrBefore");
+    assert!(!ref_poc0.used_for_long_term_reference);
+
+    // POC 6: lists POC 2 ONLY in StCurrBefore (delta -4) and POC 4 in StCurrBefore (delta -2),
+    // with NO LT entries. Because POC 2 is ALREADY marked long-term in the DPB, StCurrBefore must
+    // NOT match POC 2, and POC 2 (and POC 0) must be dropped!
+    let pic6_instrs = ctx
+        .put_access_unit(make_au(
+            NalUnitType::TrailR,
+            0,
+            false,
+            6,
+            &[(1, true), (1, true)], // deltas -2 (POC 4) and -4 (POC 2)
+            &[],
+        ))
+        .unwrap();
+    assert_eq!(pic6_instrs.len(), 2);
+    let DecoderInstructionH265::Drop { reference_ids } = &pic6_instrs[0] else {
+        panic!("expected Drop");
+    };
+    assert!(reference_ids.contains(&id_poc0));
+    assert!(reference_ids.contains(&id_poc2));
+    let DecoderInstructionH265::Decode {
+        decode_info: info6, ..
+    } = &pic6_instrs[1]
+    else {
+        panic!("expected Decode");
+    };
+    assert_eq!(info6.ref_pic_set_st_curr_before, vec![Some(*id_poc4), None]);
+    assert_eq!(info6.reference_pictures.len(), 1);
+    assert_eq!(info6.reference_pictures[0].id, *id_poc4);
+    assert!(!info6.reference_pictures[0].used_for_long_term_reference);
+}
+
+#[test]
+fn bitstream_error_is_reexported_next_to_parser_error() {
+    let err: ParserErrorH265 = BitstreamError::UnexpectedEof.into();
+    assert!(matches!(
+        err,
+        ParserErrorH265::Bitstream(BitstreamError::UnexpectedEof)
+    ));
+    #[cfg(supported)]
+    {
+        let root_err: crate::BitstreamError = BitstreamError::InvalidTrailingBits;
+        let parsed: crate::ParserErrorH265 = root_err.into();
+        assert!(matches!(
+            parsed,
+            crate::ParserErrorH265::Bitstream(crate::BitstreamError::InvalidTrailingBits)
+        ));
+    }
 }

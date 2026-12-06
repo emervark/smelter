@@ -30,6 +30,7 @@ impl NALUSplitter {
         }
     }
 
+    #[cfg_attr(not(vulkan), allow(dead_code))]
     pub(crate) fn new_h265(bytestream_format: InputBytestreamFormatH265) -> Self {
         match bytestream_format {
             InputBytestreamFormatH265::AnnexB => Self::AnnexB(AnnexBSplitter::default()),

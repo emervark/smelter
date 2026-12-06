@@ -141,7 +141,9 @@ pub use crate::encoders::{BytesEncoderH264, BytesEncoderH265, VideoEncoderError}
 pub use crate::encoders::{EncodeTexture, WgpuTexturesEncoderH264, WgpuTexturesEncoderH265};
 pub use crate::instance::VideoInstance;
 pub use crate::parser::{
-    h264::ParserErrorH264, h265::ParserErrorH265, reference_manager::ReferenceManagementError,
+    h264::ParserErrorH264,
+    h265::{BitstreamError, ParserErrorH265},
+    reference_manager::ReferenceManagementError,
 };
 #[cfg(feature = "transcoder")]
 pub use crate::transcoder::{TranscodedChunk, VideoTranscoder, VideoTranscoderError};

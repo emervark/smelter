@@ -122,10 +122,9 @@ impl DecodeCodec for H264Codec {
                 .baseline
                 .as_ref()
                 .or_else(|| caps.profile(caps.max_profile()?)),
-            vk::native::StdVideoH264ProfileIdc_STD_VIDEO_H264_PROFILE_IDC_MAIN => caps
-                .main
-                .as_ref()
-                .or_else(|| caps.profile(caps.max_profile()?)),
+            vk::native::StdVideoH264ProfileIdc_STD_VIDEO_H264_PROFILE_IDC_MAIN => {
+                caps.main.as_ref().or(caps.high.as_ref())
+            }
             vk::native::StdVideoH264ProfileIdc_STD_VIDEO_H264_PROFILE_IDC_HIGH => {
                 caps.high.as_ref()
             }
@@ -284,6 +283,10 @@ impl DecodeCodec for H264Codec {
         &decode_info.rbsp_bytes
     }
 
+    fn retains_reference_slot(_decode_info: &Self::DecodeInfo) -> bool {
+        true
+    }
+
     fn setup_reference_info(decode_info: &Self::DecodeInfo) -> Self::StdReferenceInfo {
         decode_info.picture_info.into()
     }
@@ -377,5 +380,71 @@ impl DecodeCodec for H264Codec {
             crop_offset_y: picture_meta.crop_offset.y as u32,
             output_frame: true,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backends::vulkan::vulkan_device::caps::NativeDecodeH264Capabilities;
+
+    fn dummy_caps() -> NativeDecodeProfileCapabilities<H264Codec> {
+        NativeDecodeProfileCapabilities {
+            video_capabilities: vk::VideoCapabilitiesKHR::default(),
+            decode_capabilities: vk::VideoDecodeCapabilitiesKHR::default(),
+            codec_decode_capabilities: vk::VideoDecodeH264CapabilitiesKHR::default(),
+            dpb_format_properties: vk::VideoFormatPropertiesKHR::default(),
+            dst_format_properties: None,
+        }
+    }
+
+    fn key(profile_idc: vk::native::StdVideoH264ProfileIdc) -> H264DecodeProfileKey {
+        H264DecodeProfileKey {
+            profile_idc,
+            picture_layout: vk::VideoDecodeH264PictureLayoutFlagsKHR::PROGRESSIVE,
+        }
+    }
+
+    #[test]
+    fn main_profile_does_not_fall_back_to_baseline() {
+        let baseline_only = NativeDecodeH264Capabilities {
+            baseline: Some(dummy_caps()),
+            main: None,
+            high: None,
+        };
+        assert!(
+            H264Codec::decode_profile_capabilities(
+                &baseline_only,
+                &key(vk::native::StdVideoH264ProfileIdc_STD_VIDEO_H264_PROFILE_IDC_BASELINE),
+            )
+            .is_some()
+        );
+        assert!(
+            H264Codec::decode_profile_capabilities(
+                &baseline_only,
+                &key(vk::native::StdVideoH264ProfileIdc_STD_VIDEO_H264_PROFILE_IDC_MAIN),
+            )
+            .is_none()
+        );
+        assert!(
+            H264Codec::decode_profile_capabilities(
+                &baseline_only,
+                &key(vk::native::StdVideoH264ProfileIdc_STD_VIDEO_H264_PROFILE_IDC_HIGH),
+            )
+            .is_none()
+        );
+
+        let high_only = NativeDecodeH264Capabilities {
+            baseline: None,
+            main: None,
+            high: Some(dummy_caps()),
+        };
+        assert!(
+            H264Codec::decode_profile_capabilities(
+                &high_only,
+                &key(vk::native::StdVideoH264ProfileIdc_STD_VIDEO_H264_PROFILE_IDC_MAIN),
+            )
+            .is_some()
+        );
     }
 }

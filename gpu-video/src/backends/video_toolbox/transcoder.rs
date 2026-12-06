@@ -233,10 +233,10 @@ impl Transcoder {
         let decoder_pipeline = pipeline.clone();
         let decoder = VTDecoderH264::new_pixel_buffers(
             DecoderParameters {
-                corrupted_state_handling: Default::default(),
                 bytestream_format: params.input_parameters.bytestream_format,
                 usage_flags: DecoderUsage::Transcoding,
                 max_in_flight_submissions,
+                ..Default::default()
             },
             Box::new(move |frame| {
                 let mut pipeline = decoder_pipeline.lock().unwrap();

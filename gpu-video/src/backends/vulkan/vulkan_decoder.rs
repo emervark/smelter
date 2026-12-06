@@ -96,6 +96,7 @@ pub(crate) struct VulkanDecoder<'a, C: DecodeCodec> {
     pre_session_parameters: C::ParameterSetStore,
     pub(crate) tracker: DecoderTracker,
     reference_id_to_dpb_slot_index: FxHashMap<ReferenceId, usize>,
+    last_non_reference_id: Option<ReferenceId>,
     decoding_device: Arc<DecodingDevice<C>>,
     usage_info: vk::VideoDecodeUsageInfoKHR<'a>,
     image_modifiers: ImageModifiers,
@@ -149,6 +150,7 @@ impl<C: DecodeCodec> VulkanDecoder<'_, C> {
             pre_session_parameters: C::ParameterSetStore::default(),
             tracker,
             reference_id_to_dpb_slot_index: Default::default(),
+            last_non_reference_id: None,
             usage_info,
             image_modifiers,
             decode_query_pool_size,
@@ -183,6 +185,9 @@ impl<'a, C: DecodeCodec> VulkanDecoder<'a, C> {
                             if let Some(session) = self.video_session_resources.as_mut() {
                                 session.free_reference_picture(dpb_idx);
                             }
+                        }
+                        None if self.last_non_reference_id == Some(reference_id) => {
+                            self.last_non_reference_id = None;
                         }
                         None => return Err(VulkanDecoderError::NonExistentReferenceRequested),
                     };
@@ -293,6 +298,8 @@ impl<'a, C: DecodeCodec> VulkanDecoder<'a, C> {
                 .reset_all_allocations();
 
             self.reference_id_to_dpb_slot_index.clear();
+            self.last_non_reference_id = None;
+            video_session_resources.initialized = false;
         }
 
         // begin video coding
@@ -384,7 +391,8 @@ impl<'a, C: DecodeCodec> VulkanDecoder<'a, C> {
         };
 
         // Reset the video session on IDR / IRAP(NoRaslOutputFlag=1) or first decode on a fresh session.
-        if reset_session || !video_session_resources.initialized {
+        // `initialized` is committed only after `decode_queues.submit` succeeds.
+        if !video_session_resources.initialized {
             let control_info = vk::VideoCodingControlInfoKHR::default()
                 .flags(vk::VideoCodingControlFlagsKHR::RESET);
 
@@ -395,13 +403,13 @@ impl<'a, C: DecodeCodec> VulkanDecoder<'a, C> {
                     .video_queue_ext
                     .cmd_control_video_coding_khr(cmd_buffer.buffer(), &control_info)
             };
-            video_session_resources.initialized = true;
         }
 
-        // Allocate a DPB slot for the current picture and fill its setup slot info.
+        // Select a free DPB slot for the current picture without committing its active bit yet;
+        // the bit is committed after `decode_queues.submit` succeeds (and only for reference pictures).
         let new_reference_slot_index = video_session_resources
             .decoding_images
-            .allocate_reference_picture()?;
+            .next_free_slot()?;
 
         let new_reference_slot_std_reference_info = C::setup_reference_info(decode_information);
         let mut new_reference_slot_dpb_slot_info =
@@ -504,16 +512,31 @@ impl<'a, C: DecodeCodec> VulkanDecoder<'a, C> {
             DecoderTrackerWaitState::Decode,
         )?;
 
-        // After submitting the decode, register the new reference picture's DPB slot.
-        self.reference_id_to_dpb_slot_index
-            .insert(reference_id, new_reference_slot_index);
+        let wait_guard = TimelineWaitGuard::new(
+            self.tracker.semaphore_tracker.semaphore.clone(),
+            decode_wait_value,
+            Some(self.tracker.command_buffer_pools.clone()),
+        );
+
+        // Commit session initialization and DPB bookkeeping only after submission succeeds.
+        video_session_resources.initialized = true;
+        if C::retains_reference_slot(decode_information) {
+            video_session_resources
+                .decoding_images
+                .mark_slot_active(new_reference_slot_index);
+            self.reference_id_to_dpb_slot_index
+                .insert(reference_id, new_reference_slot_index);
+            self.last_non_reference_id = None;
+        } else {
+            self.last_non_reference_id = Some(reference_id);
+        }
 
         let in_flight_resources = InFlightDecodeResources {
-            _video_session: video_session_resources.video_session.clone(),
             _video_session_params: video_session_resources
                 .parameters_manager
                 .parameters
                 .clone(),
+            _video_session: video_session_resources.video_session.clone(),
             _dpb_image_with_view: video_session_resources
                 .decoding_images
                 .dpb_image_with_view(),
@@ -526,6 +549,7 @@ impl<'a, C: DecodeCodec> VulkanDecoder<'a, C> {
         let metadata = C::decode_result_metadata(decode_information, reset_session, &picture_meta);
 
         Ok(DecodeSubmission {
+            wait_guard,
             decode_result: DecodeResult {
                 frame: DecodeSubmissionImageInfo {
                     image: target_image,
@@ -540,7 +564,6 @@ impl<'a, C: DecodeCodec> VulkanDecoder<'a, C> {
         })
     }
 
-    #[cfg(feature = "wgpu")]
     /// Makes the frame copied at `value` safe for the wgpu queue: waits for it
     /// here ([`crate::parameters::WgpuOutputWait::Cpu`]), or adds the wait to
     /// the queue. Returns what the frame's texture holds until it is dropped.
@@ -598,22 +621,35 @@ impl<'a, C: DecodeCodec> VulkanDecoder<'a, C> {
     ) -> Result<(wgpu::Texture, SemaphoreWaitValue), VulkanDecoderError> {
         use wgpu::hal::vulkan::Api as VkApi;
 
-        let hal_device = unsafe { wgpu_device.as_hal::<VkApi>().unwrap() };
+        let Some(hal_device) = (unsafe { wgpu_device.as_hal::<VkApi>() }) else {
+            return Err(VulkanDecoderError::VulkanDecoderUnsupported);
+        };
+
+        let width = decode_output.metadata.cropped_width;
+        let height = decode_output.metadata.cropped_height;
+        if width < 2 || height < 2 || width % 2 != 0 || height % 2 != 0 {
+            return Err(VulkanDecoderError::InvalidInputData(format!(
+                "NV12 cropped dimensions {width}x{height} must be non-zero even numbers"
+            )));
+        }
 
         let copy_extent = vk::Extent3D {
-            width: decode_output.metadata.cropped_width,
-            height: decode_output.metadata.cropped_height,
+            width,
+            height,
             depth: 1,
         };
-        let crop_offset_x = decode_output.metadata.crop_offset_x as i32;
-        let crop_offset_y = decode_output.metadata.crop_offset_y as i32;
+        let crop_offset_x = i32::try_from(decode_output.metadata.crop_offset_x).map_err(|_| {
+            VulkanDecoderError::InvalidInputData("crop_offset_x overflows i32".into())
+        })?;
+        let crop_offset_y = i32::try_from(decode_output.metadata.crop_offset_y).map_err(|_| {
+            VulkanDecoderError::InvalidInputData("crop_offset_y overflows i32".into())
+        })?;
 
-        let queue_indices = [
-            self.decoding_device.queues.transfer.family_index as u32,
-            self.decoding_device.queues.wgpu.family_index as u32,
-        ];
+        let transfer_family = self.decoding_device.queues.transfer.family_index as u32;
+        let wgpu_family = self.decoding_device.queues.wgpu.family_index as u32;
+        let queue_indices = [transfer_family, wgpu_family];
 
-        let create_info = vk::ImageCreateInfo::default()
+        let mut create_info = vk::ImageCreateInfo::default()
             .flags(vk::ImageCreateFlags::MUTABLE_FORMAT)
             .image_type(vk::ImageType::TYPE_2D)
             .format(vk::Format::G8_B8R8_2PLANE_420_UNORM)
@@ -627,9 +663,14 @@ impl<'a, C: DecodeCodec> VulkanDecoder<'a, C> {
                     | vk::ImageUsageFlags::TRANSFER_DST
                     | vk::ImageUsageFlags::TRANSFER_SRC,
             )
-            .sharing_mode(vk::SharingMode::CONCURRENT)
-            .queue_family_indices(&queue_indices)
             .initial_layout(vk::ImageLayout::UNDEFINED);
+        create_info = if transfer_family != wgpu_family {
+            create_info
+                .sharing_mode(vk::SharingMode::CONCURRENT)
+                .queue_family_indices(&queue_indices)
+        } else {
+            create_info.sharing_mode(vk::SharingMode::EXCLUSIVE)
+        };
 
         let image = Image::new(
             self.decoding_device.allocator.clone(),
@@ -642,7 +683,7 @@ impl<'a, C: DecodeCodec> VulkanDecoder<'a, C> {
 
         decode_output.frame.image.transition_layout_single_layer(
             &mut cmd_buffer,
-            vk::PipelineStageFlags2::NONE..vk::PipelineStageFlags2::COPY,
+            vk::PipelineStageFlags2::COPY..vk::PipelineStageFlags2::COPY,
             vk::AccessFlags2::NONE..vk::AccessFlags2::TRANSFER_READ,
             vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
             decode_output.frame.layer,
@@ -725,7 +766,13 @@ impl<'a, C: DecodeCodec> VulkanDecoder<'a, C> {
             DecoderTrackerWaitState::DownloadImageToBuffer,
         )?;
 
+        let mut transfer_guard = TimelineWaitGuard::new(
+            self.tracker.semaphore_tracker.semaphore.clone(),
+            semaphore_wait_value,
+            Some(self.tracker.command_buffer_pools.clone()),
+        );
         let wait_semaphore = self.wgpu_queue_wait(wgpu_queue, semaphore_wait_value)?;
+        transfer_guard.disarm();
 
         let image = Arc::new(image);
         let image_clone = image.clone();
@@ -880,7 +927,7 @@ impl<'a, C: DecodeCodec> VulkanDecoder<'a, C> {
 
         decode_output.frame.image.transition_layout_single_layer(
             &mut cmd_buffer,
-            vk::PipelineStageFlags2::NONE..vk::PipelineStageFlags2::COPY,
+            vk::PipelineStageFlags2::COPY..vk::PipelineStageFlags2::COPY,
             vk::AccessFlags2::NONE..vk::AccessFlags2::TRANSFER_READ,
             vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
             decode_output.frame.layer,
@@ -974,7 +1021,13 @@ impl<'a, C: DecodeCodec> VulkanDecoder<'a, C> {
             DecoderTrackerWaitState::DownloadImageToBuffer,
         )?;
 
+        let mut transfer_guard = TimelineWaitGuard::new(
+            self.tracker.semaphore_tracker.semaphore.clone(),
+            semaphore_wait_value,
+            Some(self.tracker.command_buffer_pools.clone()),
+        );
         let wait_semaphore = self.wgpu_queue_wait(wgpu_queue, semaphore_wait_value)?;
+        transfer_guard.disarm();
 
         let wrap_plane = |image: Image,
                           extent: vk::Extent3D,
@@ -1139,7 +1192,7 @@ impl<'a, C: DecodeCodec> VulkanDecoder<'a, C> {
 
         image.transition_layout_single_layer(
             &mut cmd_buffer,
-            vk::PipelineStageFlags2::NONE..vk::PipelineStageFlags2::COPY,
+            vk::PipelineStageFlags2::COPY..vk::PipelineStageFlags2::COPY,
             vk::AccessFlags2::NONE..vk::AccessFlags2::TRANSFER_READ,
             vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
             layer,
@@ -1343,10 +1396,57 @@ pub(crate) struct DecodeSubmissionImageInfo {
     pub(crate) layer: u32,
 }
 
+/// Waits on a submitted timeline value when dropped while still armed, protecting in-flight GPU
+/// resources on error paths after a queue submission succeeds.
+pub(crate) struct TimelineWaitGuard {
+    semaphore: Arc<TimelineSemaphore>,
+    wait_value: SemaphoreWaitValue,
+    command_buffer_pools: Option<DecoderCommandBufferPools>,
+    armed: bool,
+}
+
+impl TimelineWaitGuard {
+    pub(crate) fn new(
+        semaphore: Arc<TimelineSemaphore>,
+        wait_value: SemaphoreWaitValue,
+        command_buffer_pools: Option<DecoderCommandBufferPools>,
+    ) -> Self {
+        Self {
+            semaphore,
+            wait_value,
+            command_buffer_pools,
+            armed: true,
+        }
+    }
+
+    pub(crate) fn update_wait_value(&mut self, wait_value: SemaphoreWaitValue) {
+        self.wait_value = wait_value;
+    }
+
+    pub(crate) fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for TimelineWaitGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if let Err(err) = self.semaphore.wait(self.wait_value, u64::MAX) {
+            error!("Failed to wait for in-flight submission on error path: {err}");
+        } else if let Some(pools) = &self.command_buffer_pools {
+            pools.mark_submitted_as_free(self.wait_value);
+        }
+    }
+}
+
 /// Vulkan resources that must be kept alive while a decode submission is in flight.
 pub(crate) struct InFlightDecodeResources {
-    _video_session: Arc<VideoSession>,
+    // `_video_session_params` must be dropped before `_video_session` because
+    // `VkVideoSessionParametersKHR` is a child of `VkVideoSessionKHR`.
     _video_session_params: Arc<VideoSessionParameters>,
+    _video_session: Arc<VideoSession>,
     _dpb_image_with_view: Arc<ImageWithView>,
     _dst_image_with_view: Option<Arc<ImageWithView>>,
     input_buffer: Option<DecodeInputBuffer>,
@@ -1362,6 +1462,9 @@ impl Drop for InFlightDecodeResources {
 }
 
 pub(crate) struct DecodeSubmission<'borrow, 'decoder, C: DecodeCodec> {
+    // Dropped first if `DecodeSubmission` is dropped without completing, ensuring the GPU has
+    // finished reading `result_query` and `in_flight_resources` before they are released.
+    wait_guard: TimelineWaitGuard,
     pub(crate) decode_result: DecodeResult<DecodeSubmissionImageInfo>,
     pub(crate) decode_wait_value: SemaphoreWaitValue,
     pub(crate) decoder: &'borrow mut VulkanDecoder<'decoder, C>,
@@ -1370,9 +1473,23 @@ pub(crate) struct DecodeSubmission<'borrow, 'decoder, C: DecodeCodec> {
 }
 
 impl<C: DecodeCodec> DecodeSubmission<'_, '_, C> {
+    #[cfg(feature = "transcoder")]
+    pub(crate) fn into_in_flight(
+        mut self,
+        wait_value: SemaphoreWaitValue,
+    ) -> (
+        TimelineWaitGuard,
+        Option<ResultQuery<vk::QueryResultStatusKHR>>,
+        InFlightDecodeResources,
+    ) {
+        self.wait_guard.update_wait_value(wait_value);
+        (self.wait_guard, self.result_query, self.in_flight_resources)
+    }
+
     pub(crate) fn finish_without_output(self) -> (DownloadFrameSubmission<()>, SemaphoreWaitValue) {
         (
             DownloadFrameSubmission {
+                wait_guard: self.wait_guard,
                 frame: (),
                 decode_metadata: self.decode_result.metadata,
                 result_query: self.result_query,
@@ -1383,12 +1500,14 @@ impl<C: DecodeCodec> DecodeSubmission<'_, '_, C> {
     }
 
     pub(crate) fn download_to_buffer(
-        self,
+        mut self,
     ) -> Result<(DownloadFrameSubmission<Buffer>, SemaphoreWaitValue), VulkanDecoderError> {
         let (buffer, wait_value) = self.decoder.output_to_buffer(&self.decode_result)?;
+        self.wait_guard.update_wait_value(wait_value);
 
         Ok((
             DownloadFrameSubmission {
+                wait_guard: self.wait_guard,
                 frame: buffer,
                 decode_metadata: self.decode_result.metadata,
                 result_query: self.result_query,
@@ -1400,7 +1519,7 @@ impl<C: DecodeCodec> DecodeSubmission<'_, '_, C> {
 
     #[cfg(feature = "wgpu")]
     pub(crate) fn download_to_wgpu_texture(
-        self,
+        mut self,
         wgpu_device: &wgpu::Device,
         wgpu_queue: &wgpu::Queue,
     ) -> Result<
@@ -1413,9 +1532,11 @@ impl<C: DecodeCodec> DecodeSubmission<'_, '_, C> {
         let (texture, wait_value) =
             self.decoder
                 .output_to_wgpu_texture(wgpu_device, wgpu_queue, &self.decode_result)?;
+        self.wait_guard.update_wait_value(wait_value);
 
         Ok((
             DownloadFrameSubmission {
+                wait_guard: self.wait_guard,
                 frame: texture,
                 decode_metadata: self.decode_result.metadata,
                 result_query: self.result_query,
@@ -1427,6 +1548,9 @@ impl<C: DecodeCodec> DecodeSubmission<'_, '_, C> {
 }
 
 pub(crate) struct DownloadFrameSubmission<T> {
+    // Dropped first if the submission is never handed off to / completed by the waiter thread,
+    // ensuring `frame`, `result_query`, and `_in_flight_resources` are not released while in use.
+    wait_guard: TimelineWaitGuard,
     pub(crate) frame: T,
     pub(crate) decode_metadata: DecodeResultMetadata,
     pub(crate) result_query: Option<ResultQuery<vk::QueryResultStatusKHR>>,
@@ -1464,6 +1588,10 @@ impl DownloadFrameSubmission<Buffer> {
 }
 
 impl<T> DownloadFrameSubmission<T> {
+    pub(crate) fn mark_completed(&mut self) {
+        self.wait_guard.disarm();
+    }
+
     pub(crate) fn check_decode_results(&self) -> Result<(), VulkanDecoderError> {
         let Some(query) = &self.result_query else {
             return Ok(());

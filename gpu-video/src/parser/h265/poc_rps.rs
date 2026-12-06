@@ -53,20 +53,8 @@ impl PictureKind {
     }
 
     #[inline]
-    #[allow(dead_code)]
-    pub(crate) fn is_cra(self) -> bool {
-        matches!(self, Self::Cra)
-    }
-
-    #[inline]
     pub(crate) fn is_rasl(self) -> bool {
         matches!(self, Self::Rasl)
-    }
-
-    #[inline]
-    #[allow(dead_code)]
-    pub(crate) fn is_radl(self) -> bool {
-        matches!(self, Self::Radl)
     }
 }
 
@@ -97,7 +85,8 @@ pub(crate) struct PictureOrderInfo {
     pub kind: PictureKind,
     pub is_irap: bool,
     pub is_idr: bool,
-    /// `true` if this picture is not a sub-layer non-reference (SLNR) picture.
+    /// `true` if this picture may be used as a reference picture (i.e. not an SLNR
+    /// picture at the highest temporal sub-layer, ITU-T H.265 §7.4.2.2).
     pub is_reference: bool,
     /// Derived `NoRaslOutputFlag` for IRAP pictures (`false` for non-IRAP).
     pub no_rasl_output_flag: bool,
@@ -124,13 +113,6 @@ pub(crate) struct PocRpsTracker {
 impl PocRpsTracker {
     pub(crate) fn new() -> Self {
         Self::default()
-    }
-
-    /// Resets all decoding-order state (e.g. when seeking to a new stream position).
-    /// A CRA picture immediately following `reset()` will receive `NoRaslOutputFlag = 1`.
-    #[allow(dead_code)]
-    pub(crate) fn reset(&mut self) {
-        *self = Self::default();
     }
 
     /// Notifies the tracker that an `EOS_NUT` (or `EOB_NUT`) NAL unit was seen.
@@ -165,7 +147,10 @@ impl PocRpsTracker {
         let kind = PictureKind::from_nal_unit_type(nal_type);
         let is_irap = kind.is_irap();
         let is_idr = kind.is_idr();
-        let is_reference = !nal_type.is_sub_layer_non_ref();
+        // Per ITU-T H.265 §7.4.2.2, an SLNR picture at a temporal sub-layer lower than
+        // `sps_max_sub_layers_minus1` may still be referenced by higher temporal sub-layers.
+        let is_reference = !nal_type.is_sub_layer_non_ref()
+            || nal_header.temporal_id < sps.sps_max_sub_layers_minus1;
 
         // §8.1.3: NoRaslOutputFlag derivation.
         let no_rasl_output_flag = if is_idr || kind.is_bla() {

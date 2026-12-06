@@ -65,10 +65,10 @@ impl VulkanTranscoder {
         let decoder = VulkanDecoderH264::new(
             Arc::new(device.decoding_device()?),
             DecoderParameters {
-                corrupted_state_handling: Default::default(),
                 bytestream_format: config.input_parameters.bytestream_format,
                 usage_flags: DecoderUsage::Transcoding,
                 max_in_flight_submissions: max_in_flight,
+                ..Default::default()
             },
             ImageModifiers {
                 create_flags: vk::ImageCreateFlags::EXTENDED_USAGE
@@ -156,7 +156,7 @@ impl VulkanTranscoder {
                 continue;
             };
 
-            let metadata = &frame.decode_result.metadata;
+            let metadata = frame.decode_result.metadata;
             let cropped_extent = vk::Extent2D {
                 width: metadata.cropped_width,
                 height: metadata.cropped_height,
@@ -165,26 +165,37 @@ impl VulkanTranscoder {
                 self.resizing_pipeline
                     .run(&mut frame, cropped_extent, &mut self.encoders)?;
 
+            let resize_wait_value = output.wait_value;
+            let resize_outputs = output.outputs;
+            let (wait_guard, result_query, decode_in_flight) =
+                frame.into_in_flight(resize_wait_value);
+            let mut guarded = (
+                wait_guard,
+                result_query,
+                decode_in_flight,
+                output.in_flight_resources,
+            );
+
             self.resize_submission_tracker
-                .submit(Duration::MAX, output.wait_value, move || {
-                    if let Some(query) = frame.result_query.take()
+                .submit(Duration::MAX, resize_wait_value, move || {
+                    guarded.0.disarm();
+                    if let Some(query) = guarded.1.take()
                         && let Err(err) = query.check_results_blocking()
                     {
                         error!("Decoding a frame failed: {err}");
                         decode_failed_flag.store(true, Ordering::Relaxed);
                     }
 
-                    decoder_command_buffer_pools.mark_submitted_as_free(output.wait_value);
+                    decoder_command_buffer_pools.mark_submitted_as_free(resize_wait_value);
                     resizing_pipeline_command_buffer_pools
-                        .mark_submitted_as_free(output.wait_value);
+                        .mark_submitted_as_free(resize_wait_value);
 
-                    drop(frame.in_flight_resources);
-                    drop(output.in_flight_resources);
+                    drop(guarded);
                 })?;
 
             let sorted = self.sorter.put(DecodeResult {
-                frame: output.outputs,
-                metadata: frame.decode_result.metadata,
+                frame: resize_outputs,
+                metadata,
             });
 
             for resized_images in sorted {

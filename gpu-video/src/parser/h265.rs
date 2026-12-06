@@ -1,3 +1,5 @@
+#![cfg_attr(not(vulkan), allow(dead_code))]
+
 use thiserror::Error;
 
 use super::h264::AvccPrefixLength;
@@ -7,9 +9,10 @@ pub(crate) mod au_splitter;
 pub(crate) mod bitstream;
 pub(crate) mod common;
 pub(crate) mod nalu;
+#[cfg(any(vulkan, test))]
 pub(crate) mod poc_rps;
 pub(crate) mod pps;
-#[cfg(supported)]
+#[cfg(vulkan)]
 pub(crate) mod reference_manager;
 pub(crate) mod slice;
 pub(crate) mod sps;
@@ -20,7 +23,7 @@ mod tests;
 
 pub use au_splitter::AccessUnitH265;
 use au_splitter::{AuSplitterH265, NalParserH265};
-use bitstream::BitstreamError;
+pub use bitstream::BitstreamError;
 
 /// Byte length of the NAL unit length prefix in HVCC streams.
 pub type HvccPrefixLength = AvccPrefixLength;
@@ -89,16 +92,15 @@ pub struct ParserH265 {
 }
 
 impl ParserH265 {
-    #[allow(dead_code)]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn with_options(options: ParserOptionsH265) -> Self {
+    pub fn new(options: ParserOptionsH265) -> Self {
         Self {
             nalu_splitter: NALUSplitter::new_h265(options.input_format),
             ..Self::default()
         }
+    }
+
+    pub fn with_options(options: ParserOptionsH265) -> Self {
+        Self::new(options)
     }
 
     /// Feeds a byte chunk in the configured input format into the parser and
@@ -140,7 +142,7 @@ impl ParserH265 {
         Ok(access_units)
     }
 
-    #[cfg_attr(not(test), expect(dead_code))]
+    #[cfg(test)]
     pub(crate) fn nal_parser(&self) -> &NalParserH265 {
         &self.nal_parser
     }

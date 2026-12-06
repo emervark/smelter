@@ -60,7 +60,7 @@ impl AccessUnitH265 {
 
     /// Concatenates all slice segment NAL units (each prefixed with `0x00000001`
     /// and with emulation-prevention bytes intact) and returns `(bitstream, slice_segment_offsets)`.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn slice_bitstream_and_offsets(&self) -> (Vec<u8>, Vec<u32>) {
         let total_len: usize = self
             .nalus
@@ -83,7 +83,7 @@ impl AccessUnitH265 {
     }
 
     /// Returns `true` if this access unit contains an `EOS_NUT` or `EOB_NUT` NAL unit.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn has_eos(&self) -> bool {
         self.nalus
             .iter()
@@ -94,6 +94,7 @@ impl AccessUnitH265 {
 /// Stateful HEVC NAL unit parser maintaining active VPS, SPS, and PPS tables.
 #[derive(Debug)]
 pub(crate) struct NalParserH265 {
+    #[cfg(test)]
     vps: [Option<Arc<Vps>>; 16],
     sps: [Option<Arc<Sps>>; 16],
     pps: [Option<Arc<Pps>>; 64],
@@ -102,6 +103,7 @@ pub(crate) struct NalParserH265 {
 impl Default for NalParserH265 {
     fn default() -> Self {
         Self {
+            #[cfg(test)]
             vps: std::array::from_fn(|_| None),
             sps: std::array::from_fn(|_| None),
             pps: std::array::from_fn(|_| None),
@@ -110,17 +112,17 @@ impl Default for NalParserH265 {
 }
 
 impl NalParserH265 {
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn get_vps(&self, id: u8) -> Option<&Arc<Vps>> {
         self.vps.get(usize::from(id)).and_then(Option::as_ref)
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn get_sps(&self, id: u8) -> Option<&Arc<Sps>> {
         self.sps.get(usize::from(id)).and_then(Option::as_ref)
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn get_pps(&self, id: u8) -> Option<&Arc<Pps>> {
         self.pps.get(usize::from(id)).and_then(Option::as_ref)
     }
@@ -136,41 +138,51 @@ impl NalParserH265 {
         let header = NalUnitHeader::parse(nal_body)?;
         let payload = &nal_body[NalUnitHeader::SIZE..];
 
-        let parsed = match header.nal_unit_type {
-            NalUnitType::Vps => {
-                let rbsp = extract_rbsp(payload);
-                let vps = Arc::new(Vps::parse(&rbsp)?);
-                self.vps[usize::from(vps.vps_video_parameter_set_id)] = Some(Arc::clone(&vps));
-                ParsedNaluH265::Vps(vps)
+        // Per ITU-T H.265 §7.4.2.2, base-layer (Annex A) decoders ignore NAL units with
+        // `nuh_layer_id != 0`.
+        let parsed = if header.nuh_layer_id != 0 {
+            ParsedNaluH265::Other(header.nal_unit_type)
+        } else {
+            match header.nal_unit_type {
+                NalUnitType::Vps => {
+                    let rbsp = extract_rbsp(payload);
+                    let vps = Arc::new(Vps::parse(&rbsp)?);
+                    #[cfg(test)]
+                    {
+                        self.vps[usize::from(vps.vps_video_parameter_set_id)] =
+                            Some(Arc::clone(&vps));
+                    }
+                    ParsedNaluH265::Vps(vps)
+                }
+                NalUnitType::Sps => {
+                    let rbsp = extract_rbsp(payload);
+                    let sps = Arc::new(Sps::parse(&rbsp)?);
+                    self.sps[usize::from(sps.sps_seq_parameter_set_id)] = Some(Arc::clone(&sps));
+                    ParsedNaluH265::Sps(sps)
+                }
+                NalUnitType::Pps => {
+                    let rbsp = extract_rbsp(payload);
+                    let pps = Arc::new(Pps::parse(&rbsp)?);
+                    self.pps[usize::from(pps.pps_pic_parameter_set_id)] = Some(Arc::clone(&pps));
+                    ParsedNaluH265::Pps(pps)
+                }
+                t if t.is_slice_segment() => {
+                    let rbsp = extract_rbsp_prefix(payload, MAX_SLICE_HEADER_RBSP_BYTES);
+                    let (slice_header, pps, sps) = SliceSegmentHeader::parse(
+                        header,
+                        &rbsp,
+                        |id| self.pps[usize::from(id)].clone(),
+                        |id| self.sps[usize::from(id)].clone(),
+                    )?;
+                    ParsedNaluH265::Slice(Box::new(SliceSegment {
+                        nal_header: header,
+                        header: slice_header,
+                        sps,
+                        pps,
+                    }))
+                }
+                other => ParsedNaluH265::Other(other),
             }
-            NalUnitType::Sps => {
-                let rbsp = extract_rbsp(payload);
-                let sps = Arc::new(Sps::parse(&rbsp)?);
-                self.sps[usize::from(sps.sps_seq_parameter_set_id)] = Some(Arc::clone(&sps));
-                ParsedNaluH265::Sps(sps)
-            }
-            NalUnitType::Pps => {
-                let rbsp = extract_rbsp(payload);
-                let pps = Arc::new(Pps::parse(&rbsp)?);
-                self.pps[usize::from(pps.pps_pic_parameter_set_id)] = Some(Arc::clone(&pps));
-                ParsedNaluH265::Pps(pps)
-            }
-            t if t.is_slice_segment() => {
-                let rbsp = extract_rbsp_prefix(payload, MAX_SLICE_HEADER_RBSP_BYTES);
-                let (slice_header, pps, sps) = SliceSegmentHeader::parse(
-                    header,
-                    &rbsp,
-                    |id| self.pps[usize::from(id)].clone(),
-                    |id| self.sps[usize::from(id)].clone(),
-                )?;
-                ParsedNaluH265::Slice(Box::new(SliceSegment {
-                    nal_header: header,
-                    header: slice_header,
-                    sps,
-                    pps,
-                }))
-            }
-            other => ParsedNaluH265::Other(other),
         };
 
         Ok(NaluH265 {
@@ -203,7 +215,10 @@ impl AuSplitterH265 {
         let starts_new_au = self.has_vcl
             && match &nalu.parsed {
                 ParsedNaluH265::Slice(slice) => slice.header.first_slice_segment_in_pic_flag,
-                _ => nalu.header.nal_unit_type.starts_access_unit_before_vcl(),
+                _ => {
+                    nalu.header.nuh_layer_id == 0
+                        && nalu.header.nal_unit_type.starts_access_unit_before_vcl()
+                }
             };
 
         let emitted = if starts_new_au {
@@ -230,6 +245,7 @@ impl AuSplitterH265 {
                 nalus: std::mem::take(&mut self.buffered_nalus).into_boxed_slice(),
             })
         } else {
+            self.buffered_nalus.clear();
             None
         }
     }

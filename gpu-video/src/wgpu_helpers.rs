@@ -4,7 +4,10 @@ mod rgba_to_nv12;
 pub use nv12_to_rgba::*;
 pub use rgba_to_nv12::*;
 
-use crate::device::{ColorRange, ColorSpace};
+use crate::{
+    VideoTextureFormat,
+    device::{ColorRange, ColorSpace},
+};
 
 #[derive(Debug, thiserror::Error)]
 pub enum WgpuConverterInitError {
@@ -18,6 +21,12 @@ pub enum WgpuConverterInitError {
     IncompatibleFrame {
         expected: (ColorSpace, ColorRange),
         actual: (ColorSpace, ColorRange),
+    },
+
+    #[error("Unsupported video texture format {actual:?}; expected {expected:?}")]
+    UnsupportedTextureFormat {
+        expected: VideoTextureFormat,
+        actual: VideoTextureFormat,
     },
 }
 

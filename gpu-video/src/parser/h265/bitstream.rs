@@ -199,16 +199,6 @@ impl<'a> BitReader<'a> {
         }
     }
 
-    /// Advances to the next byte boundary if not already byte-aligned.
-    #[allow(dead_code)]
-    pub(crate) fn byte_align(&mut self) -> Result<(), BitstreamError> {
-        let rem = self.bit_pos % 8;
-        if rem != 0 {
-            self.skip_bits(8 - rem)?;
-        }
-        Ok(())
-    }
-
     /// Consumes `rbsp_trailing_bits()` (ITU-T H.265 §7.3.2.11): one stop bit
     /// equal to `1`, followed by zero bits until byte-aligned.
     pub(crate) fn read_rbsp_trailing_bits(&mut self) -> Result<(), BitstreamError> {
@@ -221,24 +211,6 @@ impl<'a> BitReader<'a> {
             }
         }
         Ok(())
-    }
-
-    /// Implements `more_rbsp_data()` (ITU-T H.265 §7.2).
-    ///
-    /// Returns `true` if there is unread RBSP data before the final
-    /// `rbsp_stop_one_bit` of `rbsp_trailing_bits()`.
-    #[allow(dead_code)]
-    pub(crate) fn more_rbsp_data(&self) -> bool {
-        if self.bit_pos >= self.total_bits {
-            return false;
-        }
-        let Some(last_nonzero_idx) = self.rbsp.iter().rposition(|&b| b != 0) else {
-            return false;
-        };
-        let last_byte = self.rbsp[last_nonzero_idx];
-        let trailing_zeros = last_byte.trailing_zeros() as usize;
-        let stop_bit_pos = last_nonzero_idx * 8 + (7 - trailing_zeros);
-        self.bit_pos < stop_bit_pos
     }
 }
 

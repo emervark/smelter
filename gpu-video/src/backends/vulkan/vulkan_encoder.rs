@@ -116,8 +116,8 @@ impl From<VulkanEncoderError> for VideoEncoderError {
 
 struct VideoSessionResources<'a> {
     max_dpb_slots: u32,
-    video_session: Arc<VideoSession>,
     parameters: Arc<VideoSessionParameters>,
+    video_session: Arc<VideoSession>,
     dpb: DecodedPicturesBuffer<'a>,
     quality_level: u32,
     rate_control: RateControl,
@@ -146,7 +146,7 @@ impl VideoSessionResources<'_> {
         let max_references = parameters.max_references.get();
         let max_dpb_slots = max_references + 1; // +1 for current picture
 
-        let video_session = VideoSession::new(
+        let video_session = Arc::new(VideoSession::new(
             &encoding_device.vulkan_device,
             &encoding_device.encode_queues,
             profile_info,
@@ -157,7 +157,7 @@ impl VideoSessionResources<'_> {
             max_references,
             vk::VideoSessionCreateFlagsKHR::ALLOW_ENCODE_PARAMETER_OPTIMIZATIONS,
             &encode_capabilities.video_capabilities.std_header_version,
-        )?;
+        )?);
 
         let use_separate_images = encode_capabilities
             .video_capabilities
@@ -182,17 +182,16 @@ impl VideoSessionResources<'_> {
             C::codec_parameters(parameters, &encode_capabilities.codec_encode_capabilities)?;
 
         let session_parameters = VideoSessionParameters::new::<C>(
-            encoding_device.vulkan_device.device.clone(),
-            video_session.session,
+            video_session.clone(),
             C::vk_parameters(&codec_parameters),
             None,
             Some(parameters.quality_level),
         )?;
 
         Ok(Self {
-            video_session: Arc::new(video_session),
-            dpb,
             parameters: Arc::new(session_parameters),
+            video_session,
+            dpb,
             max_dpb_slots,
             quality_level: parameters.quality_level,
             rate_control: RateControl::EncoderDefault,
@@ -285,8 +284,8 @@ impl TrackerKind for EncoderTrackerKind {
 pub(crate) type EncoderTracker = Tracker<EncoderTrackerKind>;
 
 pub(crate) struct InFlightEncodeResources {
-    _video_session: Arc<VideoSession>,
     _video_session_params: Arc<VideoSessionParameters>,
+    _video_session: Arc<VideoSession>,
     _dpb_image_with_view: Arc<ImageWithView>,
     _image: Arc<Image>,
     _view: ImageView,

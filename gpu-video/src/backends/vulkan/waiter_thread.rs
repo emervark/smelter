@@ -32,8 +32,15 @@ pub(crate) struct WaiterThreadHandle {
 
 impl WaiterThreadHandle {
     pub(crate) fn submit(&self, request: SubmissionWaitRequest) -> Result<(), VulkanCommonError> {
-        self.shared.wait_requests.lock().unwrap().push(request);
-        self.shared.waker_semaphore.wake()
+        let mut wait_requests = self.shared.wait_requests.lock().unwrap();
+        wait_requests.push(request);
+        if let Err(err) = self.shared.waker_semaphore.wake() {
+            let popped = wait_requests.pop();
+            drop(wait_requests);
+            drop(popped);
+            return Err(err);
+        }
+        Ok(())
     }
 }
 

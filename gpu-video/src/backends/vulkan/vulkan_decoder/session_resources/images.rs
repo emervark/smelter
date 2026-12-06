@@ -70,19 +70,7 @@ impl<'a> DecodingImages<'a> {
         ];
 
         let granularity = video_caps.picture_access_granularity;
-        let align_w = granularity.width.max(1);
-        let align_h = granularity.height.max(1);
-        let max_cap = video_caps.max_coded_extent;
-        let image_extent = vk::Extent2D {
-            width: max_coded_extent
-                .width
-                .next_multiple_of(align_w)
-                .min(max_cap.width.max(max_coded_extent.width)),
-            height: max_coded_extent
-                .height
-                .next_multiple_of(align_h)
-                .min(max_cap.height.max(max_coded_extent.height)),
-        };
+        let image_extent = align_image_extent(max_coded_extent, granularity)?;
 
         let dpb = DecodedPicturesBuffer::new(
             decoding_device,
@@ -144,8 +132,12 @@ impl<'a> DecodingImages<'a> {
         self.dpb.reference_slot_info()
     }
 
-    pub(crate) fn allocate_reference_picture(&mut self) -> Result<usize, VulkanDecoderError> {
-        Ok(self.dpb.allocate_reference_picture()?)
+    pub(crate) fn next_free_slot(&self) -> Result<usize, VulkanDecoderError> {
+        Ok(self.dpb.next_free_slot()?)
+    }
+
+    pub(crate) fn mark_slot_active(&mut self, i: usize) {
+        self.dpb.mark_slot_active(i);
     }
 
     pub(crate) fn video_resource_info(
@@ -182,4 +174,25 @@ impl<'a> DecodingImages<'a> {
     pub(crate) fn dst_image_with_view(&self) -> Option<Arc<ImageWithView>> {
         self.dst_image.as_ref().map(|i| i.image_with_view.clone())
     }
+}
+
+fn align_up(value: u32, alignment: u32) -> Result<u32, VulkanDecoderError> {
+    let align = alignment.max(1);
+    let rem = value % align;
+    let add = if rem == 0 { 0 } else { align - rem };
+    value.checked_add(add).ok_or_else(|| {
+        VulkanDecoderError::InvalidInputData(format!(
+            "coded extent dimension {value} overflows when aligned to granularity {align}"
+        ))
+    })
+}
+
+pub(super) fn align_image_extent(
+    coded_extent: vk::Extent2D,
+    picture_access_granularity: vk::Extent2D,
+) -> Result<vk::Extent2D, VulkanDecoderError> {
+    Ok(vk::Extent2D {
+        width: align_up(coded_extent.width, picture_access_granularity.width)?,
+        height: align_up(coded_extent.height, picture_access_granularity.height)?,
+    })
 }

@@ -700,19 +700,27 @@ impl ShortTermRefPicSet {
             // for callers that want flattened deltas.
             for i in 0..neg_count {
                 let diff = if i == 0 {
-                    -rps.delta_poc_s0[0] - 1
+                    -i64::from(rps.delta_poc_s0[0]) - 1
                 } else {
-                    rps.delta_poc_s0[i - 1] - rps.delta_poc_s0[i] - 1
+                    i64::from(rps.delta_poc_s0[i - 1]) - i64::from(rps.delta_poc_s0[i]) - 1
                 };
-                rps.delta_poc_s0_minus1[i] = u16::try_from(diff).unwrap_or(0);
+                rps.delta_poc_s0_minus1[i] = u16::try_from(diff).map_err(|_| {
+                    ParserErrorH265::InvalidShortTermRps(
+                        "derived delta_poc_s0_minus1 out of u16 range",
+                    )
+                })?;
             }
             for i in 0..pos_count {
                 let diff = if i == 0 {
-                    rps.delta_poc_s1[0] - 1
+                    i64::from(rps.delta_poc_s1[0]) - 1
                 } else {
-                    rps.delta_poc_s1[i] - rps.delta_poc_s1[i - 1] - 1
+                    i64::from(rps.delta_poc_s1[i]) - i64::from(rps.delta_poc_s1[i - 1]) - 1
                 };
-                rps.delta_poc_s1_minus1[i] = u16::try_from(diff).unwrap_or(0);
+                rps.delta_poc_s1_minus1[i] = u16::try_from(diff).map_err(|_| {
+                    ParserErrorH265::InvalidShortTermRps(
+                        "derived delta_poc_s1_minus1 out of u16 range",
+                    )
+                })?;
             }
         } else {
             let num_negative_pics = r.read_ue()? as usize;
@@ -725,7 +733,7 @@ impl ShortTermRefPicSet {
                 });
             }
             let num_positive_pics = r.read_ue()? as usize;
-            if num_negative_pics + num_positive_pics > max_pics {
+            if num_positive_pics > max_pics - num_negative_pics {
                 return Err(ParserErrorH265::OutOfRange {
                     field: "num_positive_pics",
                     value: num_positive_pics as i64,

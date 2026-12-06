@@ -17,11 +17,11 @@ A library for hardware video decoding and encoding, in Rust, with [wgpu] integra
 
 The goal of this library is to provide easy access to hardware video coding. You can use it to decode and encode a video frame to/from `Vec<u8>` with pixel data, or straight to/from GPU textures through [wgpu]. Currently, we support the following codecs:
 
-|            | Decode | Encode |
-|:----------:|:------:|:------:|
-| H.264/AVC  | ✅      | ✅      |
-| H.265/HEVC | ❌      | ✅      |
-| AV1        | ❌      | 🚧     |
+|            | Decode                            | Encode |
+|:----------:|:---------------------------------:|:------:|
+| H.264/AVC  | ✅                                | ✅     |
+| H.265/HEVC | ✅ (Main and Main10, Vulkan only) | ✅     |
+| AV1        | ❌                                | 🚧     |
 
 - ✅ - should work, file issues if there are problems
 - 🚧 - working on this currently

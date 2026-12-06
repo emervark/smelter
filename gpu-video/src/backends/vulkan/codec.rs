@@ -109,6 +109,10 @@ pub(crate) trait DecodeCodec: Codec + 'static {
 
     fn bitstream_bytes(decode_info: &Self::DecodeInfo) -> &[u8];
 
+    /// Whether the decoded picture's DPB slot stays active in the decoder's `slot_active_bitmap`
+    /// after submission (until a subsequent `Drop` or session reset).
+    fn retains_reference_slot(decode_info: &Self::DecodeInfo) -> bool;
+
     fn setup_reference_info(decode_info: &Self::DecodeInfo) -> Self::StdReferenceInfo;
 
     fn dpb_slot_info<'a>(ref_info: &'a Self::StdReferenceInfo) -> Self::DpbSlotInfo<'a>;

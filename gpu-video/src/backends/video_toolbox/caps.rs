@@ -13,8 +13,7 @@ use objc2_video_toolbox::{
 };
 
 use crate::capabilities::{
-    DecodeCapabilities, DecodeH264Capabilities, DecodeH264ProfileCapabilities,
-    DecodeH265Capabilities, DecodeH265ProfileCapabilities, EncodeCapabilities,
+    DecodeCapabilities, DecodeH264Capabilities, DecodeH264ProfileCapabilities, EncodeCapabilities,
     EncodeH264Capabilities, EncodeH265Capabilities, EncodeProfileCapabilities,
     RateControlCapabilities,
 };
@@ -22,7 +21,6 @@ use crate::capabilities::{
 const ASSUMED_MIN_DIMENSION: u32 = 16;
 const ASSUMED_MAX_DIMENSION: u32 = 8192;
 const ASSUMED_H264_MAX_LEVEL_IDC: u8 = 62;
-const ASSUMED_H265_MAX_LEVEL_IDC: u8 = 186;
 const ASSUMED_ENCODE_MAX_REFERENCES: u32 = 0;
 
 const ENCODER_PROBE_WIDTH: i32 = 1920;
@@ -31,7 +29,7 @@ const ENCODER_PROBE_HEIGHT: i32 = 1080;
 pub(crate) fn query_decode_capabilities() -> DecodeCapabilities {
     DecodeCapabilities {
         h264: hardware_decode_supported(kCMVideoCodecType_H264).then(decode_h264_capabilities),
-        h265: hardware_decode_supported(kCMVideoCodecType_HEVC).then(decode_h265_capabilities),
+        h265: None,
     }
 }
 
@@ -63,19 +61,6 @@ fn decode_h264_capabilities() -> DecodeH264Capabilities {
         baseline_profile: Some(profile),
         main_profile: Some(profile),
         high_profile: Some(profile),
-    }
-}
-
-fn decode_h265_capabilities() -> DecodeH265Capabilities {
-    DecodeH265Capabilities {
-        main_profile: Some(DecodeH265ProfileCapabilities {
-            min_width: ASSUMED_MIN_DIMENSION,
-            max_width: ASSUMED_MAX_DIMENSION,
-            min_height: ASSUMED_MIN_DIMENSION,
-            max_height: ASSUMED_MAX_DIMENSION,
-            max_level_idc: ASSUMED_H265_MAX_LEVEL_IDC,
-        }),
-        main10_profile: None,
     }
 }
 

@@ -3,6 +3,13 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
+#[cfg(vulkan)]
+use crate::parser::h265::{
+    ParserH265,
+    reference_manager::{
+        DecoderInstructionH265, ReferenceContextH265, compile_to_decoder_instructions_h265,
+    },
+};
 use crate::{
     DecoderEvent, EncodedInputChunk, ParserErrorH264, ParserErrorH265, ReferenceManagementError,
     VideoBackendError,
@@ -10,12 +17,7 @@ use crate::{
     parser::{
         decoder_instructions::{DecoderInstruction, compile_to_decoder_instructions},
         h264::{AccessUnit, ParserH264},
-        h265::{
-            AccessUnitH265, ParserH265,
-            reference_manager::{
-                DecoderInstructionH265, ReferenceContextH265, compile_to_decoder_instructions_h265,
-            },
-        },
+        h265::AccessUnitH265,
         reference_manager::ReferenceContext,
     },
 };
@@ -89,14 +91,14 @@ impl EventProcessorH264 {
 /// Backends set the shared `decode_failed` flag from their completion threads when a submitted
 /// frame fails to decode. The flag is consumed at the start of the next event, which marks the
 /// reference state as corrupted.
-#[cfg_attr(video_toolbox, expect(dead_code))]
+#[cfg(vulkan)]
 pub(crate) struct EventProcessorH265 {
     parser: ParserH265,
     reference_ctx: ReferenceContextH265,
     decode_failed: Arc<AtomicBool>,
 }
 
-#[cfg_attr(video_toolbox, expect(dead_code))]
+#[cfg(vulkan)]
 impl EventProcessorH265 {
     pub(crate) fn new(
         parser: ParserH265,

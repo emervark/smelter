@@ -1,5 +1,5 @@
 use crate::{
-    OutputFrame, VideoTexture, WgpuConverterInitError,
+    OutputFrame, VideoTexture, VideoTextureFormat, WgpuConverterInitError,
     device::{ColorRange, ColorSpace},
     parameters::WgpuConverterParameters,
     wgpu_helpers::WgpuSampler,
@@ -101,6 +101,12 @@ impl WgpuNv12ToRgbaConverter {
         decoded_frame: &OutputFrame<VideoTexture>,
     ) -> Result<wgpu::BindGroup, WgpuConverterInitError> {
         let OutputFrame { data, metadata } = decoded_frame;
+        if data.format() != VideoTextureFormat::Nv12 {
+            return Err(WgpuConverterInitError::UnsupportedTextureFormat {
+                expected: VideoTextureFormat::Nv12,
+                actual: data.format(),
+            });
+        }
         if (metadata.color_space != ColorSpace::Unspecified
             && metadata.color_space != self.params.color_space)
             || metadata.color_range != self.params.color_range
@@ -163,5 +169,101 @@ impl WgpuNv12ToRgbaConverter {
         render_pass.set_bind_group(1, &self.sampler.bg, &[]);
         render_pass.set_pipeline(&self.pipeline);
         render_pass.draw(0..3, 0..1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::FrameMetadata;
+
+    fn create_noop_device() -> wgpu::Device {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::NOOP,
+            backend_options: wgpu::BackendOptions {
+                noop: wgpu::NoopBackendOptions {
+                    enable: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
+        });
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::None,
+            compatible_surface: None,
+            force_fallback_adapter: false,
+            ..Default::default()
+        }))
+        .expect("noop wgpu adapter must be available in dev-dependencies");
+        let (device, _queue) =
+            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                required_features: wgpu::Features::TEXTURE_FORMAT_NV12
+                    | wgpu::Features::TEXTURE_FORMAT_16BIT_NORM,
+                ..Default::default()
+            }))
+            .expect("noop wgpu device must support NV12 and 16BIT_NORM features");
+        device
+    }
+
+    #[test]
+    fn nv12_to_rgba_rejects_p010_video_texture() {
+        let device = create_noop_device();
+        let converter = WgpuNv12ToRgbaConverter::new(
+            &device,
+            WgpuConverterParameters {
+                color_space: ColorSpace::BT709,
+                color_range: ColorRange::Limited,
+            },
+        )
+        .unwrap();
+
+        let make_tex = |width, height, format| {
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: None,
+                size: wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            })
+        };
+
+        let nv12_frame = OutputFrame {
+            data: VideoTexture::from_nv12_texture(make_tex(352, 288, wgpu::TextureFormat::NV12)),
+            metadata: FrameMetadata {
+                pts: None,
+                color_space: ColorSpace::BT709,
+                color_range: ColorRange::Limited,
+                bit_depth: 8,
+            },
+        };
+        assert!(converter.create_input_bind_group(&nv12_frame).is_ok());
+
+        let p010_frame = OutputFrame {
+            data: VideoTexture::from_planes(
+                make_tex(352, 288, wgpu::TextureFormat::R16Unorm),
+                make_tex(176, 144, wgpu::TextureFormat::Rg16Unorm),
+            ),
+            metadata: FrameMetadata {
+                pts: None,
+                color_space: ColorSpace::BT709,
+                color_range: ColorRange::Limited,
+                bit_depth: 10,
+            },
+        };
+        assert!(matches!(
+            converter.create_input_bind_group(&p010_frame),
+            Err(WgpuConverterInitError::UnsupportedTextureFormat {
+                expected: VideoTextureFormat::Nv12,
+                actual: VideoTextureFormat::P010,
+            })
+        ));
     }
 }

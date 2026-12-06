@@ -22,7 +22,7 @@ use crate::{
         wrappers::ProfileInfo,
     },
     device::{ColorRange, ColorSpace},
-    frame_sorter::DecodeResultMetadata,
+    frame_sorter::{DecodeResultMetadata, FrameFlushBehavior},
     parser::{
         h265::{
             pps::Pps,
@@ -92,10 +92,11 @@ fn fill_ref_pic_set_slots(
 fn make_std_reference_info(
     pic_order_cnt_val: i32,
     used_for_long_term_reference: bool,
+    unused_for_reference: bool,
 ) -> vk::native::StdVideoDecodeH265ReferenceInfo {
     let mut flags: vk::native::StdVideoDecodeH265ReferenceInfoFlags = unsafe { std::mem::zeroed() };
     flags.set_used_for_long_term_reference(used_for_long_term_reference as u32);
-    flags.set_unused_for_reference(0);
+    flags.set_unused_for_reference(unused_for_reference as u32);
 
     vk::native::StdVideoDecodeH265ReferenceInfo {
         flags,
@@ -418,8 +419,16 @@ impl DecodeCodec for H265Codec {
         &decode_info.bitstream
     }
 
+    fn retains_reference_slot(decode_info: &Self::DecodeInfo) -> bool {
+        decode_info.is_reference
+    }
+
     fn setup_reference_info(decode_info: &Self::DecodeInfo) -> Self::StdReferenceInfo {
-        make_std_reference_info(decode_info.pic_order_cnt_val, false)
+        make_std_reference_info(
+            decode_info.pic_order_cnt_val,
+            false,
+            !decode_info.is_reference,
+        )
     }
 
     fn dpb_slot_info<'a>(ref_info: &'a Self::StdReferenceInfo) -> Self::DpbSlotInfo<'a> {
@@ -435,7 +444,11 @@ impl DecodeCodec for H265Codec {
             .map(|r| {
                 (
                     r.id,
-                    make_std_reference_info(r.pic_order_cnt_val, r.used_for_long_term_reference),
+                    make_std_reference_info(
+                        r.pic_order_cnt_val,
+                        r.used_for_long_term_reference,
+                        false,
+                    ),
                 )
             })
             .collect()
@@ -497,10 +510,22 @@ impl DecodeCodec for H265Codec {
         _is_reset: bool,
         picture_meta: &DecodePictureMeta,
     ) -> DecodeResultMetadata {
+        let flush_behavior = if decode_info.no_output_of_prior_pics {
+            match decode_info.flush_behavior {
+                FrameFlushBehavior::FlushAndEmitImmediately => {
+                    FrameFlushBehavior::DiscardAndEmitImmediately
+                }
+                FrameFlushBehavior::FlushBeforePush => FrameFlushBehavior::DiscardBeforePush,
+                other => other,
+            }
+        } else {
+            decode_info.flush_behavior
+        };
+
         DecodeResultMetadata {
             pic_order_cnt: decode_info.pic_order_cnt_val,
             max_num_reorder_frames: decode_info.max_num_reorder_frames,
-            flush_behavior: decode_info.flush_behavior,
+            flush_behavior,
             pts: decode_info.pts,
             color_space: picture_meta.color_space,
             color_range: picture_meta.color_range,
@@ -519,7 +544,7 @@ mod tests {
     use super::*;
     use crate::{
         device::CorruptedStateHandling,
-        frame_sorter::{DecodeResult, FrameFlushBehavior, FrameSorter},
+        frame_sorter::{DecodeResult, FrameSorter},
         parser::{
             h265::{
                 HvccPrefixLength, InputBytestreamFormatH265, ParserH265, ParserOptionsH265,
@@ -536,15 +561,16 @@ mod tests {
     };
 
     const MAIN8_OPENGOP: &[u8] =
-        include_bytes!("../../../../../tests/hevc_fixtures/main8_bframes_opengop.hevc");
+        include_bytes!("../../../../parser/h265/test_data/main8_bframes_opengop.hevc");
     const MAIN8_NVENC: &[u8] =
-        include_bytes!("../../../../../tests/hevc_fixtures/main8_nvenc.hevc");
-    const MAIN10: &[u8] = include_bytes!("../../../../../tests/hevc_fixtures/main10.hevc");
+        include_bytes!("../../../../parser/h265/test_data/main8_nvenc.hevc");
+    const MAIN10: &[u8] = include_bytes!("../../../../parser/h265/test_data/main10.hevc");
 
     struct SimulatedDecodedPicture {
         reset_session: bool,
         pixel_format: PixelFormat,
         std_picture_info: vk::native::StdVideoDecodeH265PictureInfo,
+        setup_reference_info: vk::native::StdVideoDecodeH265ReferenceInfo,
         references: Vec<(ReferenceId, vk::native::StdVideoDecodeH265ReferenceInfo)>,
         slice_segment_offsets: Vec<u32>,
     }
@@ -555,6 +581,7 @@ mod tests {
         max_dpb_slots: u32,
         max_active_references: u32,
         reference_id_to_dpb_slot: FxHashMap<ReferenceId, usize>,
+        last_non_reference_id: Option<ReferenceId>,
         peak_active_slots: u32,
         peak_active_references: usize,
         frame_sorter: FrameSorter<i32>,
@@ -574,6 +601,7 @@ mod tests {
                 max_dpb_slots: 0,
                 max_active_references: 0,
                 reference_id_to_dpb_slot: FxHashMap::default(),
+                last_non_reference_id: None,
                 peak_active_slots: 0,
                 peak_active_references: 0,
                 frame_sorter: FrameSorter::default(),
@@ -640,6 +668,10 @@ mod tests {
                     }
                     DecoderInstructionH265::Drop { reference_ids } => {
                         for ref_id in reference_ids {
+                            if self.last_non_reference_id == Some(ref_id) {
+                                self.last_non_reference_id = None;
+                                continue;
+                            }
                             let slot = self
                                 .reference_id_to_dpb_slot
                                 .remove(&ref_id)
@@ -675,6 +707,7 @@ mod tests {
                             }
                             self.slot_active_bitmap = 0;
                             self.reference_id_to_dpb_slot.clear();
+                            self.last_non_reference_id = None;
                         } else {
                             let current = self.active_session_params.as_ref().unwrap();
                             assert!(
@@ -686,18 +719,19 @@ mod tests {
                             );
                         }
 
-                        // Allocate DPB slot (exact same trailing_ones rule as DecodedPicturesBuffer).
+                        // Select DPB slot (exact same trailing_ones rule as DecodedPicturesBuffer)
+                        // without committing its active bit before decode completes.
                         let new_slot = self.slot_active_bitmap.trailing_ones();
                         assert!(
                             new_slot < self.max_dpb_slots,
                             "DPB slot overflow: needed slot {new_slot} with max_dpb_slots={}",
                             self.max_dpb_slots
                         );
-                        self.slot_active_bitmap |= 1 << new_slot;
                         self.peak_active_slots = self
                             .peak_active_slots
-                            .max(self.slot_active_bitmap.count_ones());
+                            .max(self.slot_active_bitmap.count_ones() + 1);
 
+                        let setup_reference_info = H265Codec::setup_reference_info(&decode_info);
                         let references = H265Codec::reference_pictures(&decode_info);
                         assert!(
                             references.len() <= self.max_active_references as usize,
@@ -753,8 +787,15 @@ mod tests {
                             }
                         }
 
-                        self.reference_id_to_dpb_slot
-                            .insert(reference_id, new_slot as usize);
+                        if H265Codec::retains_reference_slot(&decode_info) {
+                            self.slot_active_bitmap |= 1 << new_slot;
+                            self.reference_id_to_dpb_slot
+                                .insert(reference_id, new_slot as usize);
+                            self.last_non_reference_id = None;
+                        } else {
+                            assert_eq!(self.slot_active_bitmap & (1 << new_slot), 0);
+                            self.last_non_reference_id = Some(reference_id);
+                        }
 
                         let metadata = H265Codec::decode_result_metadata(
                             &decode_info,
@@ -769,12 +810,21 @@ mod tests {
                                 self.emitted_pocs.push(out.data);
                                 self.emitted_bit_depths.push(out.metadata.bit_depth);
                             }
+                        } else {
+                            for out in self
+                                .frame_sorter
+                                .apply_flush_without_output(metadata.flush_behavior)
+                            {
+                                self.emitted_pocs.push(out.data);
+                                self.emitted_bit_depths.push(out.metadata.bit_depth);
+                            }
                         }
 
                         self.decoded_pictures.push(SimulatedDecodedPicture {
                             reset_session,
                             pixel_format: picture_meta.pixel_format,
                             std_picture_info: pic_data.std_picture_info,
+                            setup_reference_info,
                             references,
                             slice_segment_offsets: pic_data.slice_segment_offsets,
                         });
@@ -792,7 +842,7 @@ mod tests {
     }
 
     fn parse_chunked(stream: &[u8], chunk_size: usize) -> Vec<crate::parser::h265::AccessUnitH265> {
-        let mut parser = ParserH265::new();
+        let mut parser = ParserH265::default();
         let mut aus = Vec::new();
         for chunk in stream.chunks(chunk_size) {
             aus.extend(parser.parse(chunk, None).unwrap());
@@ -838,6 +888,7 @@ mod tests {
         assert_eq!(pic0.std_picture_info.flags.IrapPicFlag(), 1);
         assert_eq!(pic0.std_picture_info.flags.IdrPicFlag(), 1);
         assert_eq!(pic0.std_picture_info.flags.IsReference(), 1);
+        assert_eq!(pic0.setup_reference_info.flags.unused_for_reference(), 0);
         assert_eq!(pic0.std_picture_info.PicOrderCntVal, 0);
         assert!(pic0.references.is_empty());
         assert_eq!(pic0.slice_segment_offsets, &[0]);
@@ -860,6 +911,7 @@ mod tests {
         assert_eq!(pic3.std_picture_info.flags.IrapPicFlag(), 0);
         assert_eq!(pic3.std_picture_info.flags.IdrPicFlag(), 0);
         assert_eq!(pic3.std_picture_info.flags.IsReference(), 0);
+        assert_eq!(pic3.setup_reference_info.flags.unused_for_reference(), 1);
         assert_eq!(pic3.std_picture_info.PicOrderCntVal, 1);
         assert_eq!(pic3.references.len(), 3);
         assert_ne!(
@@ -1037,7 +1089,7 @@ mod tests {
         let usage = vk::VideoDecodeUsageInfoKHR::default();
 
         // Main10 fixture must select STD_VIDEO_H265_PROFILE_IDC_MAIN_10 with TYPE_10 bit depths.
-        let mut main10_parser = ParserH265::new();
+        let mut main10_parser = ParserH265::default();
         let _ = main10_parser.parse(MAIN10, None).unwrap();
         let _ = main10_parser.flush().unwrap();
         let main10_sps = main10_parser
@@ -1134,7 +1186,7 @@ mod tests {
         }
 
         // Base valid Main 8-bit 4:2:0 SPS.
-        let mut main8_parser = ParserH265::new();
+        let mut main8_parser = ParserH265::default();
         let _ = main8_parser.parse(MAIN8_OPENGOP, None).unwrap();
         let _ = main8_parser.flush().unwrap();
         let base_sps = main8_parser
@@ -1256,13 +1308,13 @@ mod tests {
         use crate::backends::vulkan::vulkan_device::caps::NativeDecodeH265Capabilities;
 
         let usage = vk::VideoDecodeUsageInfoKHR::default();
-        let mut p8 = ParserH265::new();
+        let mut p8 = ParserH265::default();
         let _ = p8.parse(MAIN8_OPENGOP, None).unwrap();
         let _ = p8.flush().unwrap();
         let sps8 = p8.nal_parser().get_sps(0).unwrap().as_ref().clone();
         let pps8 = p8.nal_parser().get_pps(0).unwrap().as_ref().clone();
 
-        let mut p10 = ParserH265::new();
+        let mut p10 = ParserH265::default();
         let _ = p10.parse(MAIN10, None).unwrap();
         let _ = p10.flush().unwrap();
         let mut sps10 = p10.nal_parser().get_sps(0).unwrap().as_ref().clone();
@@ -1489,7 +1541,7 @@ mod tests {
 
     #[test]
     fn std_video_h265_parameter_structs_and_store_updates() {
-        let mut parser = ParserH265::new();
+        let mut parser = ParserH265::default();
         let _ = parser.parse(MAIN8_OPENGOP, None).unwrap();
         let _ = parser.flush().unwrap();
 
@@ -1659,6 +1711,7 @@ mod tests {
             max_num_reorder_frames: 0,
             flush_behavior: FrameFlushBehavior::FlushAndEmitImmediately,
             pic_output_flag: true,
+            no_output_of_prior_pics: false,
         });
         let meta = H265Codec::active_picture_meta(&store, &dummy_decode_info).unwrap();
         assert_eq!(
@@ -1797,5 +1850,57 @@ mod tests {
         // Skipping AU 0 (IDR) and feeding AU 1 (TRAIL_R referencing POC 0) must return CorruptedState.
         let err = strict_ctx.put_access_unit(aus.remove(1)).unwrap_err();
         assert!(matches!(err, ReferenceManagementError::CorruptedState));
+
+        // Verify decode_result_metadata maps no_output_of_prior_pics to Discard* behaviors.
+        let dummy_meta = DecodePictureMeta {
+            coded_extent: vk::Extent2D {
+                width: 352,
+                height: 288,
+            },
+            cropped_extent: vk::Extent2D {
+                width: 352,
+                height: 288,
+            },
+            crop_offset: vk::Offset2D { x: 0, y: 0 },
+            color_space: ColorSpace::BT709,
+            color_range: ColorRange::Limited,
+            pixel_format: PixelFormat::Nv12,
+        };
+        let mut irap_info = Box::new(DecodeInformationH265 {
+            bitstream: vec![0, 0, 1, 0x28, 0x01],
+            slice_segment_offsets: vec![0],
+            vps_id: 0,
+            sps_id: 0,
+            pps_id: 0,
+            pic_order_cnt_val: 0,
+            is_irap: true,
+            is_idr: true,
+            is_reference: true,
+            short_term_ref_pic_set_sps_flag: false,
+            num_bits_for_st_ref_pic_set_in_slice: 0,
+            num_delta_pocs_of_ref_rps_idx: 0,
+            ref_pic_set_st_curr_before: Vec::new(),
+            ref_pic_set_st_curr_after: Vec::new(),
+            ref_pic_set_lt_curr: Vec::new(),
+            reference_pictures: Vec::new(),
+            pts: None,
+            max_num_reorder_frames: 2,
+            flush_behavior: FrameFlushBehavior::FlushAndEmitImmediately,
+            pic_output_flag: false,
+            no_output_of_prior_pics: true,
+        });
+        let result_meta = H265Codec::decode_result_metadata(&irap_info, true, &dummy_meta);
+        assert!(!result_meta.output_frame);
+        assert_eq!(
+            result_meta.flush_behavior,
+            FrameFlushBehavior::DiscardAndEmitImmediately
+        );
+
+        irap_info.flush_behavior = FrameFlushBehavior::FlushBeforePush;
+        let result_meta = H265Codec::decode_result_metadata(&irap_info, true, &dummy_meta);
+        assert_eq!(
+            result_meta.flush_behavior,
+            FrameFlushBehavior::DiscardBeforePush
+        );
     }
 }

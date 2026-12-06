@@ -153,7 +153,7 @@ impl VideoDecoderBackend<AccessUnit> for VulkanBytesDecoderH264 {
             let Some(submission) = self.decoder.decode(instruction)? else {
                 continue;
             };
-            let (frame, semaphore_wait_value) = submission.download_to_buffer()?;
+            let (mut frame, semaphore_wait_value) = submission.download_to_buffer()?;
 
             let command_buffer_pools = self.decoder.decoder.tracker.command_buffer_pools.clone();
             let decode_failed = self.decoder.event_processor.decode_failed_flag();
@@ -161,6 +161,7 @@ impl VideoDecoderBackend<AccessUnit> for VulkanBytesDecoderH264 {
 
             self.submission_tracker
                 .submit(Duration::MAX, semaphore_wait_value, move || {
+                    frame.mark_completed();
                     command_buffer_pools.mark_submitted_as_free(semaphore_wait_value);
                     let Ok(mut output) = output.lock() else {
                         return;
@@ -225,7 +226,7 @@ impl VulkanWgpuTexturesDecoderH264 {
         waiter_thread: Arc<WaiterThreadHandle>,
     ) -> Result<Self, VulkanDecoderError> {
         let transfer_queue_idx = decoding_device.queues.transfer.family_index;
-        let decoder = VulkanDecoderH264::new(
+        let mut decoder = VulkanDecoderH264::new(
             decoding_device,
             parameters,
             ImageModifiers {
@@ -234,7 +235,6 @@ impl VulkanWgpuTexturesDecoderH264 {
                 usage_flags: Default::default(),
             },
         )?;
-        let mut decoder = decoder;
         decoder.decoder.cpu_output_wait =
             parameters.wgpu_output_wait == crate::parameters::WgpuOutputWait::Cpu;
         let submission_tracker = SubmissionTracker::new(
@@ -272,19 +272,20 @@ impl crate::decoders::WgpuVideoDecoderBackend<AccessUnit> for VulkanWgpuTextures
             let Some(submission) = self.decoder.decode(instruction)? else {
                 continue;
             };
-            let (frame, semaphore_wait_value) =
+            let (mut frame, semaphore_wait_value) =
                 submission.download_to_wgpu_texture(&self.wgpu_device, &self.wgpu_queue)?;
 
-            unordered_frames.push(DecodeResult {
+            let output_frame = DecodeResult {
                 frame: frame.frame.clone(),
                 metadata: frame.decode_metadata,
-            });
+            };
 
             let command_buffer_pools = self.decoder.decoder.tracker.command_buffer_pools.clone();
             let decode_failed = self.decoder.event_processor.decode_failed_flag();
 
             self.submission_tracker
                 .submit(Duration::MAX, semaphore_wait_value, move || {
+                    frame.mark_completed();
                     command_buffer_pools.mark_submitted_as_free(semaphore_wait_value);
                     if let Err(err) = frame.check_decode_results() {
                         tracing::debug!("Frame decoding failed: {err}");
@@ -292,6 +293,8 @@ impl crate::decoders::WgpuVideoDecoderBackend<AccessUnit> for VulkanWgpuTextures
                     }
                 })
                 .map_err(VulkanDecoderError::from)?;
+
+            unordered_frames.push(output_frame);
         }
 
         let mut ordered_frames = self.frame_sorter.put_frames(unordered_frames);

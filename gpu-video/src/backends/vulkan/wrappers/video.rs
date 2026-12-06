@@ -16,13 +16,12 @@ use super::{Device, Image, ImageView, MemoryAllocation, VideoQueueExt};
 
 pub(crate) struct VideoSessionParameters {
     pub(crate) parameters: vk::VideoSessionParametersKHR,
-    device: Arc<Device>,
+    session: Arc<VideoSession>,
 }
 
 impl VideoSessionParameters {
     pub(crate) fn new<C: Codec>(
-        device: Arc<Device>,
-        session: vk::VideoSessionKHR,
+        session: Arc<VideoSession>,
         initial_parameters: C::VkParameters<'_>,
         template: Option<&Self>,
         encode_quality_level: Option<u32>,
@@ -40,7 +39,7 @@ impl VideoSessionParameters {
                     .map(|t| t.parameters)
                     .unwrap_or_else(vk::VideoSessionParametersKHR::null),
             )
-            .video_session(session);
+            .video_session(session.session);
 
         let mut decode_create_info = C::decode_parameters_create_info(&decode_add_info);
 
@@ -56,14 +55,15 @@ impl VideoSessionParameters {
         }
 
         let parameters = unsafe {
-            device
+            session
+                .device
                 .video_queue_ext
                 .create_video_session_parameters_khr(&create_info, None)?
         };
 
         Ok(Self {
             parameters,
-            device: device.clone(),
+            session,
         })
     }
 
@@ -79,7 +79,8 @@ impl VideoSessionParameters {
             .push_next(&mut parameters_add_info);
 
         unsafe {
-            self.device
+            self.session
+                .device
                 .video_queue_ext
                 .update_video_session_parameters_khr(self.parameters, &update_info)?
         };
@@ -91,7 +92,8 @@ impl VideoSessionParameters {
 impl Drop for VideoSessionParameters {
     fn drop(&mut self) {
         unsafe {
-            self.device
+            self.session
+                .device
                 .video_queue_ext
                 .destroy_video_session_parameters_khr(self.parameters, None)
         }
@@ -374,15 +376,25 @@ impl<'a> CodingImageBundle<'a> {
             .initial_layout(vk::ImageLayout::UNDEFINED)
             .push_next(&mut profile_list_info);
 
-        match queue_indices {
+        let unique_queue_indices: Vec<u32> = match queue_indices {
             Some(indices) => {
-                image_create_info = image_create_info
-                    .sharing_mode(vk::SharingMode::CONCURRENT)
-                    .queue_family_indices(indices);
+                let mut unique = Vec::with_capacity(indices.len());
+                for &idx in indices {
+                    if !unique.contains(&idx) {
+                        unique.push(idx);
+                    }
+                }
+                unique
             }
-            None => {
-                image_create_info = image_create_info.sharing_mode(vk::SharingMode::EXCLUSIVE);
-            }
+            None => Vec::new(),
+        };
+
+        if unique_queue_indices.len() > 1 {
+            image_create_info = image_create_info
+                .sharing_mode(vk::SharingMode::CONCURRENT)
+                .queue_family_indices(&unique_queue_indices);
+        } else {
+            image_create_info = image_create_info.sharing_mode(vk::SharingMode::EXCLUSIVE);
         }
 
         let mut image_view_usage_info = vk::ImageViewUsageCreateInfo::default()
@@ -605,16 +617,25 @@ impl<'a> DecodedPicturesBuffer<'a> {
             .collect()
     }
 
-    pub(crate) fn allocate_reference_picture(&mut self) -> Result<usize, VulkanCommonError> {
+    pub(crate) fn next_free_slot(&self) -> Result<usize, VulkanCommonError> {
         let i = self.slot_active_bitmap.trailing_ones();
 
         if i >= self.len.into() {
             return Err(VulkanCommonError::NoFreeSlotsInDpb);
         }
 
-        self.slot_active_bitmap |= 1 << i;
-
         Ok(i as usize)
+    }
+
+    #[inline(always)]
+    pub(crate) fn mark_slot_active(&mut self, i: usize) {
+        self.slot_active_bitmap |= 1 << i;
+    }
+
+    pub(crate) fn allocate_reference_picture(&mut self) -> Result<usize, VulkanCommonError> {
+        let i = self.next_free_slot()?;
+        self.mark_slot_active(i);
+        Ok(i)
     }
 
     pub(crate) fn video_resource_info(
